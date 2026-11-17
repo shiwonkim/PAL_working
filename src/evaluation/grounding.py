@@ -208,7 +208,14 @@ def main():
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     alignment_image = load_alignment_layer(ckpt["alignment_image"], "image", device)
     alignment_text = load_alignment_layer(ckpt["alignment_text"], "text", device)
-    method = build_method(args.method, alignment_image, alignment_text, cfg)
+    if args.method == "map_perpatch":
+        # MAP/MHA (AttnPoolAlignmentLayer) has no native per-patch rep; reuse the
+        # seg CLI's value-head descriptor (attention skipped). Same get_patch_features
+        # / get_text_features interface as the other methods, so pointing-game is identical.
+        from src.evaluation.zero_shot_segmentation_map import MAPPerPatchMethod
+        method = MAPPerPatchMethod(alignment_image, alignment_text)
+    else:
+        method = build_method(args.method, alignment_image, alignment_text, cfg)
 
     if args.split_file and Path(args.split_file).exists():
         image_ids = load_ids_from_txt(Path(args.split_file))

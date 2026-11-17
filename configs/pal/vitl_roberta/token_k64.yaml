@@ -9,6 +9,10 @@ overrides:
         dataset: "coco"
         batch_size: 64
         num_workers: 0
+        # Pin the selected layer pair (COCO ViT-L -> (23, 24)) so all seeds use the
+        # same layers as the seed42 K-sweep checkpoints (matches token_k512.yaml).
+        layer_img: 23
+        layer_txt: 24
 
     layer_selection:
         best_only: true

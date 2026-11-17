@@ -1,12 +1,14 @@
-defaults: !include ../../default.yaml
+defaults: !include /workspace/PAL/configs/default.yaml
 
 overrides:
-    # CSA (closed-form CCA) sim_dim=512, ViT-B + mpnet (768d each).
+    # CSA (closed-form CCA) sim_dim=512, ViT-L + RoBERTa-Large (both 1024d).
     alignment:
         llm_model_name: "sentence-transformers/all-mpnet-base-v2"
         lvm_model_name: "vit_base_patch14_dinov2.lvd142m"
 
     features:
+        layer_img: 11
+        layer_txt: 12
         batch_size: 64
         num_workers: 4
 
@@ -26,9 +28,8 @@ overrides:
     evaluation:
         zero_shot_datasets:
             - "stl10"
-            - "cifar10"
             - "cifar100"
-            - "imagenet"
+            - "caltech101"
             - "dtd"
             - "eurosat"
         retrieval_datasets:

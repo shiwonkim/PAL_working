@@ -9,6 +9,11 @@ overrides:
         dataset: "coco"
         batch_size: 64
         num_workers: 0
+        # Pin the selected layer pair (COCO ViT-L -> (23, 24)), skipping mutual-kNN
+        # selection so all seeds use the same layers as seed42 (matches token_k512.yaml,
+        # token_k512_max.yaml, attn_pool_d512_token.yaml).
+        layer_img: 23
+        layer_txt: 24
 
     layer_selection:
         best_only: true

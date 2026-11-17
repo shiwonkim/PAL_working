@@ -1,4 +1,4 @@
-defaults: !include ../../default.yaml
+defaults: !include /workspace/PAL/configs/default.yaml
 
 overrides:
     # CSA (closed-form CCA) sim_dim=512, ViT-L + RoBERTa-Large (both 1024d).
@@ -7,6 +7,8 @@ overrides:
         lvm_model_name: "vit_large_patch14_dinov2.lvd142m"
 
     features:
+        layer_img: 23
+        layer_txt: 24
         batch_size: 64
         num_workers: 4
 
@@ -25,10 +27,11 @@ overrides:
 
     evaluation:
         zero_shot_datasets:
-            - "cifar10"
             - "stl10"
             - "cifar100"
-            - "mnist"
+            - "caltech101"
+            - "dtd"
+            - "eurosat"
         retrieval_datasets:
             - "flickr30"
             - "coco_karpathy"

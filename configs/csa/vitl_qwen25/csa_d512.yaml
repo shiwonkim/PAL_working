@@ -1,0 +1,38 @@
+defaults: !include /workspace/PAL/configs/default.yaml
+
+overrides:
+    # CSA (closed-form CCA) sim_dim=512, ViT-L + RoBERTa-Large (both 1024d).
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"
+
+    features:
+        pool_txt: "last"
+        layer_img: 23
+        layer_txt: 23
+        batch_size: 64
+        num_workers: 4
+
+    training:
+        batch_size: 4096
+
+        cca: true
+        cca_kwargs:
+            sim_dim: 512
+            equal_weights: False
+            use_reg: False
+
+    layer_selection:
+        best_only: true
+        last_only: false
+
+    evaluation:
+        zero_shot_datasets:
+            - "stl10"
+            - "cifar100"
+            - "caltech101"
+            - "dtd"
+            - "eurosat"
+        retrieval_datasets:
+            - "flickr30"
+            - "coco_karpathy"

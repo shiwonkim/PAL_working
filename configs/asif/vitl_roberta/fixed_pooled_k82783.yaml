@@ -6,7 +6,7 @@
 # Tiers 2/3 (ASIF-faithful large-n, efficiency sweep) are parameter variants of
 # THIS file: raise num_anchors and set topk / sim_exponent in
 # alignment_layer_kwargs (large n must stay pooled — CAP would blow up (B,T,n)).
-defaults: !include ../../default.yaml
+defaults: !include /workspace/PAL/configs/default.yaml
 
 overrides:
     alignment:
@@ -17,6 +17,7 @@ overrides:
         dataset: "coco"
         batch_size: 64
         num_workers: 0
+        pool_txt: "avg"
         # Same pinned pair as PAL (23, 24); pooled cls/avg of these layers.
         layer_img: 23
         layer_txt: 24

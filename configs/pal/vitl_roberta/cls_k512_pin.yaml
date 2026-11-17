@@ -1,0 +1,52 @@
+defaults: !include ../../default.yaml
+
+# PAL CLS-only (K=512), λ=0, pinned (23,24) — the λ=0 cell of the CLS mode × struct 2x2.
+# seed42 already exists as the migrated run scarlet-galaxy-31 (layer-selection landed on
+# (23,24), score 0.2903); features are seed-independent so pinning (23,24) reproduces the
+# same trained layers for seeds 44/123. Pairs with cls_k512_struct.yaml (λ=10). pool cls/avg.
+overrides:
+    alignment:
+        llm_model_name: "sentence-transformers/all-roberta-large-v1"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"
+
+    features:
+        dataset: "coco"
+        batch_size: 64
+        num_workers: 0
+        pool_img: "cls"
+        pool_txt: "avg"
+        layer_img: 23
+        layer_txt: 24
+
+    layer_selection:
+        best_only: true
+        last_only: false
+
+    training:
+        # token_level unset -> CLS mode (2D).
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+
+        batch_size: 4096
+
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+    evaluation:
+        zero_shot_datasets:
+            - "stl10"
+            - "cifar100"
+            - "caltech101"
+            - "dtd"
+            - "eurosat"
+        retrieval_datasets:
+            - "flickr30"
+            - "coco_karpathy"

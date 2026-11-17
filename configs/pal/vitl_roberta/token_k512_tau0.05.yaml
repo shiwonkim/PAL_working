@@ -1,11 +1,3 @@
-# ASIF-style fixed-anchor baseline — Tier 1 (matched-K ablation), pooled (CLS).
-# Frozen, data-paired anchors on pooled embeddings — the closest apples-to-apples
-# ASIF-equivalent at matched K. Compare against a learned pooled PAL (CLS) run at
-# the same K to isolate the effect of learning the anchors.
-#
-# Tiers 2/3 (ASIF-faithful large-n, efficiency sweep) are parameter variants of
-# THIS file: raise num_anchors and set topk / sim_exponent in
-# alignment_layer_kwargs (large n must stay pooled — CAP would blow up (B,T,n)).
 defaults: !include ../../default.yaml
 
 overrides:
@@ -17,7 +9,10 @@ overrides:
         dataset: "coco"
         batch_size: 64
         num_workers: 0
-        # Same pinned pair as PAL (23, 24); pooled cls/avg of these layers.
+        # Pin the selected layer pair (COCO ViT-L -> (23, 24)), skipping
+        # mutual-kNN layer selection. token_level (below) decides token-vs-CLS,
+        # so pool stays the default cls/avg — used only for selection, which is
+        # skipped here; the trainer loads the single-layer token caches.
         layer_img: 23
         layer_txt: 24
 
@@ -26,16 +21,13 @@ overrides:
         last_only: false
 
     training:
-        token_level: false         # pooled (CLS) — ASIF-equivalent cell
-        fix_anchors: true          # frozen data-paired anchors, skip training
+        token_level: true
 
         alignment_layer_name: "PALAlignmentLayer"
         alignment_layer_kwargs:
             num_anchors: 512
+            pool_temperature: 0.05
             projector_dim: 0
-            fix_anchors: true
-            topk: 512
-            sim_exponent: 8.0
 
         batch_size: 4096
 
@@ -49,8 +41,11 @@ overrides:
             structure_margin: 0.0
             structure_weighting: "none"
 
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
     evaluation:
-        token_level_zero_shot: false
+        token_level_zero_shot: true
         zero_shot_datasets:
             - "stl10"
             - "cifar100"

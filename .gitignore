@@ -337,3 +337,23 @@ configs/pal/vitl_roberta/*_evallocal.yaml
 
 # scratch visualizations (throwaway experiment plots)
 scratch_*.png
+
+# journal A1/A2/D1 analysis feature dumps (local, regenerable — like results/)
+dumps/
+
+# paper/rebuttal numbers compilation (local; take offline to render tables/figures)
+csv/
+
+# qualitative figure data + viz helper (local; take offline to compose figures)
+seg_grounding/
+
+# anchor specialization/reuse qualitative data (local)
+anchor_qualitative/
+
+# Journal (A1/A2/D1) analysis moved out of src/ during ReLATE-repo cleanup (not in preprint)
+_journal_A1A2D1_backup/
+
+# Large data/results accidentally present in working tree (keep OUT of git; configs kept)
+results_new/features/
+results_new/alignment-*/
+experiments/vision_deepen/

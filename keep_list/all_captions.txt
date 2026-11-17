@@ -1,0 +1,70 @@
+### 4obj_flickr_756521713
+A woman who is sitting in a field listening to music throws a frisbree for her brown dog .
+The woman wearing the pink jacket has thrown a Frisbee for the dog to catch .
+A seated woman with short hair and a camera throws a Frisbee to a brown dog .
+Woman with camera is throwing a Frisbee for her brown dog to catch .
+A woman is throwing a red Frisbee toward a brown dog .
+
+### 4obj_flickr_4518796612
+A senior citizen sitting on the park bench sipping on a drink and holding a sandwich in his hand with his dog looking at a ball .
+A older gentleman sitting on a bench near a white dog with a ball .
+A man sits on a bench with a white dog nearby .
+An older man is sitting on a bench near a dog .
+A older man sitting with a cup of coffee .
+
+### 4obj_flickr_3051082548
+A child runs with a racket and a tennis ball in a field while being chased by a golden retriever and a young boy .
+Two young boys  one with a tennis ball  play with a dog in a grassy field .
+Two children gleefully play with a dog and a tennis ball and racket .
+These two children and dog are running through a field of grass .
+Little girl and boy playing in the park  with their dog .
+
+### 4obj_flickr_221973402
+The small boy is running in front of a black dog with a Frisbee in its mouth .
+A red shirted boy and a black dog with a Frisbee run in the green grass .
+A dog with a Frisbee in its mouth chasing a boy in a field .
+a black dog chases a boy wearing red and blue .
+A boy plays with a dog and a Frisbee .
+
+### 3obj_dog-ball-grass_flickr_895502702
+A black and white dog runs on a dry  yellow field of grass .
+A black and white dog is chasing a ball on an open plane .
+A black and white dog is running through a grassy area .
+A dog runs through a field chasing a ball .
+A dog is running towards a ball .
+
+### 3obj_dog-ball-grass_flickr_3515358125
+A dog with a red leash still attached chases over the grass toward a tennis ball .
+A dog  trailing a leash  chases a tennis ball across a grassy area .
+A large brown dog runs after a tennis ball in a field .
+A German shepherd dog is running toward a tennis ball .
+A brown dog is chasing a ball on the grass
+
+### 3obj_dog-ball-grass_flickr_2511019188
+A large black dog is catching a Frisbee while a large brown dog follows shortly after .
+Two dark colored dogs romp in the grass with a blue Frisbee .
+Two dogs are playing ; one is catching a Frisbee .
+Two dogs are catching blue Frisbees in grass .
+A dog with a Frisbee in front of a brown dog .
+
+### 3obj_person-ball-grass_coco_156170
+a man getting ready to grab a frisbee as others watch
+A man prepares to catch a yellow frisbee as people watch from a park bench.
+A man is throwing a Frisbee in the air.
+A man catching a frisbee on a field next to people.
+A man plays with a Frisbee in a park while others watch.
+
+### 3obj_person-dog-grass_coco_126815
+A dog that has a disc in its mouth.
+A large black dog sitting in the grass.
+The black dog has a yellow ring in his mouth
+A black lab dog holding a Frisbee variant in his mouth.
+A black dog sitting on grass with a toilet seat around it's head.
+
+### 3obj_person-dog-grass_coco_524291
+The black and white dog stands near a person holding a Frisbee.
+A dog is looking at a blue Frisbee.
+A dog watches a person who is holding a Frisbee.
+A dog looking at a man holding a Frisbee with another dog laying down.
+a couple of dogs that are in a grassy field
+

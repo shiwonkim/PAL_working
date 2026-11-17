@@ -1,0 +1,10 @@
+# Software environment (conda env "structure"), read from the run env.
+Python           3.10.13
+PyTorch          2.1.2  (CUDA build 11.8, cuDNN 8700)
+torchvision      0.16.2
+timm             0.9.16
+transformers     4.45.2
+numpy            1.26.4
+scikit-learn     1.5.2
+pandas           2.3.3
+# Single-GPU; GPU model/VRAM NOT logged in code -> author to specify.

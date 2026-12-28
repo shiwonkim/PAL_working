@@ -15,8 +15,14 @@ counts a hit when the argmax pixel falls in ``x <= px <= x+w and y <= py <= y+h`
 Three sources (each a subcommand)::
 
     python -m src.datasets.grounding_prep refcoco  --out-dir data/refcoco
-    python -m src.datasets.grounding_prep referit  --refer-dir data/referit/refer --out-dir data/referit
+    python -m src.datasets.grounding_prep referit  --out-dir data/referit
     python -m src.datasets.grounding_prep vg       --raw data/visual_genome/raw --out data/visual_genome/vg_test.jsonl
+
+ENVIRONMENT: the refcoco/referit builders need HuggingFace ``datasets`` (vg does
+not). Install it in a SEPARATE environment — adding ``datasets`` to the project's
+training env (conda ``structure``) upgrades ``huggingface-hub`` past transformers
+4.45.2's ``<1.0`` pin and breaks the train/eval pipeline. This is a one-off
+data-prep step; the pipeline only reads the resulting JSONL.
 
 Provenance / verification status (this repo is a code-only refactor copy; the
 original one-off builders were lost, so refcoco/referit were reconstructed from

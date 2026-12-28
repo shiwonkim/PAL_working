@@ -20,11 +20,11 @@ The image transform is a plain square resize with no crop (from
 - ``--dataset flickr30k`` (default): Flickr30k Entities. Phrases parsed from the
   Sentences files, boxes from the Annotations XML (an entity may own several
   boxes; a hit counts if the argmax lands in ANY of them).
-- ``--dataset refcoco``: RefCOCO / RefCOCO+ / RefCOCOg referring expressions as
-  JSONL (one line per expression), each a single sentence + single GT box
-  ``[x, y, w, h]`` in COCO-native pixel coords. Annotations built by
-  ``scratchpad/build_refcoco_anns.py`` from the jxu124 parquet mirrors; images are
-  COCO train2014 (all three variants).
+- ``--dataset {refcoco,referit,vg}``: RefCOCO/+/g, ReferItGame, or Visual Genome
+  as JSONL (one line per expression), each a single sentence + single GT box
+  ``[x, y, w, h]`` in original-image pixel coords. Built by
+  ``python -m src.datasets.grounding_prep {refcoco,referit,vg}``. Images are COCO
+  train2014 (refcoco), RefCLEF/SAIAPR (referit), or VG_100K (vg).
 
 Usage:
     # Flickr30k Entities
@@ -33,12 +33,12 @@ Usage:
         --ckpt <checkpoint.pth> --method anchor_codebook --label pal \
         --layer-img 23 --layer-txt 24 [--text-strategy raw] [--out_csv <path>]
 
-    # RefCOCO/+/g
+    # RefCOCO/+/g  (or --dataset referit / --dataset vg; defaults per dataset)
     python -m src.evaluation.grounding --dataset refcoco \
         --config_path configs/pal/vitl_roberta/token_k512.yaml \
         --ckpt <checkpoint.pth> --method anchor_codebook --label pal \
-        --layer-img 23 --layer-txt 24 --image-root data/COCO/train2014 \
-        --ann-dir data/refcoco --out_csv scratch_eval/grounding_refcoco_pal.csv
+        --layer-img 23 --layer-txt 24 \
+        --out_csv scratch_eval/grounding_refcoco_pal.csv
 """
 import argparse
 import csv
@@ -68,11 +68,25 @@ from src.utils.checkpoint import load_alignment_layer
 # [/EN#123/people A young boy]  ->  (entity_id="123", phrase="A young boy")
 _PHRASE_RE = re.compile(r"\[/EN#(\d+)/[^ \]]+((?:/[^ \]]+)*) ([^\]]+)\]")
 
-# RefCOCO variants and their split jsonl basenames (<variant>_<split>.jsonl)
+# JSONL-based grounding variants and their split basenames (<variant>_<split>.jsonl).
+# RefCOCO/+/g, ReferItGame and Visual Genome all share one loader + pointing core.
 VARIANT_SPLITS = {
     "refcoco": ["val", "testA", "testB"],
     "refcocoplus": ["val", "testA", "testB"],
     "refcocog": ["val", "test"],
+    "referit": ["test", "val"],
+    "vg": ["test"],
+}
+
+# Per --dataset defaults for the JSONL path (image dir + annotation dir + the
+# variants to sweep). Overridable with --image-root / --ann-dir / --variants.
+JSONL_DATASET_DEFAULTS = {
+    "refcoco": dict(image_root="data/COCO/train2014", ann_dir="data/refcoco",
+                    variants=["refcoco", "refcocoplus", "refcocog"]),
+    "referit": dict(image_root="data/referit/images", ann_dir="data/referit",
+                    variants=["referit"]),
+    "vg": dict(image_root="data/visual_genome/images", ann_dir="data/visual_genome",
+               variants=["vg"]),
 }
 
 
@@ -321,11 +335,12 @@ def main():
     p.add_argument("--layer-img", type=int, default=23)
     p.add_argument("--layer-txt", type=int, default=24)
     p.add_argument("--text-strategy", default="raw", choices=["raw", "ensemble"])
-    p.add_argument("--dataset", default="flickr30k", choices=["flickr30k", "refcoco"],
-                   help="flickr30k (Entities) or refcoco (RefCOCO/+/g)")
+    p.add_argument("--dataset", default="flickr30k",
+                   choices=["flickr30k", "refcoco", "referit", "vg"],
+                   help="flickr30k (Entities) or a JSONL set: refcoco (RefCOCO/+/g), "
+                        "referit (ReferItGame), vg (Visual Genome)")
     p.add_argument("--image-root", default=None,
-                   help="images dir (default: flickr30k -> data/flickr30k, "
-                        "refcoco -> data/COCO/train2014)")
+                   help="images dir (default per --dataset; see JSONL_DATASET_DEFAULTS)")
     p.add_argument("--max-images", type=int, default=None)
     p.add_argument("--out_csv", default=None)
     # Flickr30k Entities
@@ -335,10 +350,11 @@ def main():
     p.add_argument("--split-file", default="data/flickr30k/test.txt",
                    help="Flickr30k Entities test split (one image id per line); "
                         "takes precedence over --split-json when it exists")
-    # RefCOCO/+/g
-    p.add_argument("--ann-dir", default="data/refcoco")
-    p.add_argument("--variants", nargs="+",
-                   default=["refcoco", "refcocoplus", "refcocog"])
+    # JSONL sets (refcoco / referit / vg): defaults resolved from --dataset
+    p.add_argument("--ann-dir", default=None,
+                   help="dir with <variant>_<split>.jsonl (default per --dataset)")
+    p.add_argument("--variants", nargs="+", default=None,
+                   help="variants to sweep (default per --dataset)")
     p.add_argument("--splits", nargs="+", default=None,
                    help="restrict to these split names (default: all per variant)")
     p.add_argument("--verbose-n", type=int, default=0,
@@ -385,13 +401,16 @@ def main():
                             f"{res['pointing_acc']:.4f}", res["hits"], res["total"],
                             res["images"]])
             logger.info(f"wrote {out}")
-    else:  # refcoco
-        image_root = args.image_root or "data/COCO/train2014"
+    else:  # JSONL grounding sets: refcoco / referit / vg
+        d = JSONL_DATASET_DEFAULTS[args.dataset]
+        image_root = args.image_root or d["image_root"]
+        ann_dir = args.ann_dir or d["ann_dir"]
+        variants = args.variants or d["variants"]
         rows_out = []
-        for variant in args.variants:
+        for variant in variants:
             splits = args.splits or VARIANT_SPLITS[variant]
             for split in splits:
-                ann_path = Path(args.ann_dir) / f"{variant}_{split}.jsonl"
+                ann_path = Path(ann_dir) / f"{variant}_{split}.jsonl"
                 if not ann_path.exists():
                     logger.warning(f"missing {ann_path}, skipping {variant}/{split}")
                     continue

@@ -1,6 +1,0 @@
-# Final-run training command (seed 42; 44/123 change only --seed).
-# default.yaml + token_k512.yaml merge → the final ReLATE config (Table 1/2).
-WANDB_NAME=token_k512_seed42 WANDB_MODE=offline CUDA_VISIBLE_DEVICES=0 \
-  python -u -m src.train --config_path configs/pal/vitl_roberta/token_k512.yaml --seed 42
-# eval afterwards: python -m src.eval ... (cls/rt); run_seg_grounding_multiseed.sh (seg + flickr gr);
-#   run_grounding_referit_refcocog_ms.sh (ReferItGame + RefCOCOg gr)

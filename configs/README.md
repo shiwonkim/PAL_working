@@ -24,6 +24,10 @@ CUDA_VISIBLE_DEVICES=0 bash run_pipeline.sh configs/pal/vitl_roberta/token_k512.
 Each config uses `!include ../../default.yaml` and overrides only what it needs.
 `configs/default.yaml` is our shared base (not immutable).
 
+Trainable methods report the mean over 3 seeds — reproduce by repeating training
+with `--seed 42`, `--seed 44`, `--seed 123` (overrides `random_state`; checkpoints
+are written to per-seed directories, so runs never overwrite each other).
+
 ## Runnable configs (main comparison — Tables I, II)
 
 | config | method | role |

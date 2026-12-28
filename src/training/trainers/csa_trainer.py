@@ -31,7 +31,9 @@ def _patched_apply_pca(self, views):
 
 _mcca.MCCA._apply_pca = _patched_apply_pca
 
-from src.models.alignment.csa import NormalizedCCA
+from src.models.alignment.csa import NormalizedCCA, CSAAlignmentLayer
+from src.utils.checkpoint import serialize_alignment_layer
+from src.utils.train_utils import save_checkpoint
 from src.utils.plotting import embedding_plot, embedding_plot_w_markers
 from src.datasets.data_utils import FeatureDataset, get_meta_dict
 from src.evaluation.zero_shot_metadata import (
@@ -200,6 +202,31 @@ class CSATrainer(AlignmentTrainer):
             cca_model.fit_transform_train_data(
                 layer_image_features_train.float().numpy(),
                 layer_text_features_train.float().numpy(),
+            )
+
+            # Approach A: persist the fitted CCA as serializable affine alignment
+            # layers so src.eval loads CSA like any other method (no refit at eval,
+            # retires csa_clsret / csa_seggr). transform_data is per-view affine;
+            # CSAAlignmentLayer.from_fitted extracts (A, b) from the fitted model.
+            sim = int(cca_model.sim_dim)
+            img_dim = int(layer_image_features_train.shape[-1])
+            txt_dim = int(layer_text_features_train.shape[-1])
+            save_checkpoint(
+                run_dir=self.save_path / wandb.run.name
+                / f"{layer_comb}_{layer_comb_score:.4f}_seed{self.config['random_state']}",
+                save_dict={
+                    "epoch": 0, "best_epoch": 0, "train_step": 0,
+                    "alignment_image": serialize_alignment_layer(
+                        CSAAlignmentLayer.from_fitted(cca_model, 0, img_dim),
+                        class_name="CSAAlignmentLayer", input_dim=img_dim,
+                        kwargs={"sim_dim": sim}, modality=None),
+                    "alignment_text": serialize_alignment_layer(
+                        CSAAlignmentLayer.from_fitted(cca_model, 1, txt_dim),
+                        class_name="CSAAlignmentLayer", input_dim=txt_dim,
+                        kwargs={"sim_dim": sim}, modality=None),
+                    "config": self.config,
+                },
+                epoch=0,
             )
 
             # evaluate

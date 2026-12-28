@@ -360,3 +360,59 @@ class ReNormalizedCCA:
         if isinstance(path, str):
             path = Path(path)
         self.__dict__ = joblib.load(path.open("rb")).__dict__
+
+
+# --------------------------------------------------------------------------- #
+# Serializable CSA alignment layer (Approach A)
+# --------------------------------------------------------------------------- #
+import torch.nn as _nn  # noqa: E402
+
+from src.models.alignment.alignment_factory import AlignmentFactory  # noqa: E402
+from src.models.alignment.base_alignment_layer import BaseAlignmentLayer  # noqa: E402
+
+
+@AlignmentFactory.register()
+class CSAAlignmentLayer(BaseAlignmentLayer):
+    """One view (image or text) of a fitted CSA/CCA model as a serializable layer.
+
+    ``NormalizedCCA.transform_data`` is, per view, an AFFINE map
+    ``out = x @ A + b`` (mean-centering folded into ``b``, the CCA weights into
+    ``A``). Storing ``A``/``b`` as buffers makes CSA a normal state_dict alignment
+    layer that ``AlignmentFactory`` rebuilds and ``src.eval`` loads like any other
+    method — no CCA object / no refit at eval time. L2 normalisation is applied by
+    the eval code (retrieval / zero-shot / grounding), matching CSATrainer.
+
+    Pure affine for any rank: 2D ``(B, D)`` for retrieval/zero-shot, 3D
+    ``(B, T, D)`` per-patch for seg/grounding (no pooling — mirrors CSAMethod).
+    """
+
+    def __init__(self, input_dim: int, sim_dim: int):
+        super().__init__(input_dim=input_dim)
+        self.sim_dim = int(sim_dim)
+        self.register_buffer("A", torch.zeros(input_dim, self.sim_dim))
+        self.register_buffer("b", torch.zeros(self.sim_dim))
+
+    def forward(self, z: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        return z.to(self.A.dtype) @ self.A + self.b
+
+    @classmethod
+    def from_fitted(cls, cca_model, view: int, input_dim: int):
+        """Extract the affine (A, b) of one view (0=image, 1=text) from a fitted
+        ``NormalizedCCA`` by probing ``transform_data`` (black-box; cca_zoo-version
+        agnostic). The other view is fed zeros (independent linear maps)."""
+        other_dim = int((cca_model.traindata2_mean if view == 0
+                         else cca_model.traindata1_mean).shape[0])
+
+        def _tf(X):
+            dum = np.zeros((X.shape[0], other_dim), dtype=np.float32)
+            a, b_ = cca_model.transform_data(X.astype(np.float32), dum) if view == 0 \
+                else cca_model.transform_data(dum, X.astype(np.float32))
+            return np.asarray(a if view == 0 else b_, dtype=np.float64)
+
+        b = _tf(np.zeros((1, input_dim), dtype=np.float32))[0]          # (sim,)
+        A = _tf(np.eye(input_dim, dtype=np.float32)) - b                # (D, sim)
+        layer = cls(input_dim=input_dim, sim_dim=A.shape[1])
+        with torch.no_grad():
+            layer.A.copy_(torch.tensor(A, dtype=torch.float32))
+            layer.b.copy_(torch.tensor(b, dtype=torch.float32))
+        return layer

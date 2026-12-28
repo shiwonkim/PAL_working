@@ -515,6 +515,22 @@ class LinearPerPatchMethod(SegmentationMethod):
         ).to(device)
 
 
+class CSAPerPatchMethod(LinearPerPatchMethod):
+    """CSA (fitted CCA, serialized as ``CSAAlignmentLayer``) as a per-patch method.
+
+    The image/text layers are pure affine projections (``z @ A + b``), so per-patch
+    seg/grounding is just the image layer applied to every patch, and the text side
+    is the shared pooled-classifier path (inherited) through the text layer. CSA is
+    a CLS/pooled method (``token_level=False``). Replaces csa_seggr's ad-hoc
+    ``CSAMethod`` so CSA seg/grounding runs from the standard checkpoint."""
+    name = "csa"
+
+    def get_patch_features(self, layer_feats, device, n_prefix: int = 1):
+        with torch.no_grad():
+            patches = layer_feats[n_prefix:, :].to(device)   # (P, D), strip CLS/registers
+            return self.alignment_image(patches)             # CSA affine -> (P, sim_dim)
+
+
 # ------------------------------------------------------------------
 # Encoder + dataset + transform helpers
 # ------------------------------------------------------------------
@@ -933,6 +949,13 @@ def build_method(
             token_level=bool(cfg["training"].get("token_level", False)),
             pool_txt=pool_txt,
         )
+    if name == "csa":
+        if alignment_image is None:
+            raise ValueError("csa requires --ckpt (CSAAlignmentLayer)")
+        return CSAPerPatchMethod(
+            alignment_image=alignment_image, alignment_text=alignment_text,
+            token_level=False, pool_txt=pool_txt,   # CSA is CLS/pooled
+        )
     raise ValueError(f"unknown method {name!r}")
 
 
@@ -953,6 +976,7 @@ def auto_filter_methods(
     is_pal = "PAL" in layer_cls
     is_fa = "FA" in layer_cls
     is_linear_mlp = layer_cls in ("LinearAlignmentLayer", "ResLowRankHead", "MLPAlignmentLayer", "SAILAlignmentLayer")
+    is_csa = layer_cls == "CSAAlignmentLayer"
     keep = []
     for m in requested:
         if m == "direct_cosine":
@@ -962,6 +986,8 @@ def auto_filter_methods(
         elif m == "anchor_codebook" and is_pal:
             keep.append(m)
         elif m == "linear_perpatch" and is_linear_mlp:
+            keep.append(m)
+        elif m == "csa" and is_csa:
             keep.append(m)
         else:
             logger.warning(

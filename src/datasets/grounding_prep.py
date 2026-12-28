@@ -23,16 +23,21 @@ original one-off builders were lost, so refcoco/referit were reconstructed from
 their canonical public sources against the schema of the already-built JSONL):
 
 - ``vg``      — ported verbatim from the surviving ``experiments/vg_grounding``
-                builder; produced the tracked ``vg_test.jsonl`` (19,887 regions).
+                builder; VERIFIED to rebuild the tracked ``vg_test.jsonl``
+                byte-for-byte (19,887 regions, seed 42).
 - ``refcoco`` — reconstructed from the jxu124 RefCOCO/+/g parquet mirrors
-                (``jxu124/refcoco`` etc., needs ``pip install datasets``). The
-                deterministic transform (file_name = ``COCO_train2014_{id:012d}.jpg``,
-                bbox passthrough, one line per sentence) was verified field-by-field
-                against the existing ``data/refcoco/*.jsonl``.
-- ``referit`` — reconstructed from the standard ``refer`` RefCLEF/ReferItGame
-                release (refs.p + instances.json). Validate a rebuild by diffing
-                against the existing ``data/referit/referit_test.jsonl`` (65,193
-                expressions) before relying on it.
+                (``jxu124/refcoco`` etc., needs ``pip install datasets``).
+                VERIFIED: rebuilding all 8 splits reproduces ``data/refcoco/*.jsonl``
+                exactly. The box comes from ``raw_anns["bbox"]`` (COCO xywh), NOT the
+                top-level ``bbox`` (xyxy); jxu124 names RefCOCO/+ testA as split
+                ``"test"``. The paper's grounding uses only RefCOCOg (UMD test,
+                9,602 exprs / 2,600 imgs — reproduced exactly); refcoco/+ are extra.
+- ``referit`` — from the standard ``refer`` RefCLEF release (refs(berkeley).p +
+                instances.json), Berkeley split per the paper (Appendix A.1, 65,193
+                test exprs). NOT byte-verified in this refactor copy (refer source
+                absent on disk; the only HF mirror bundles images and is too heavy
+                to pull here). Validate by diffing a rebuild against the existing
+                ``data/referit/referit_test.jsonl``.
 """
 import argparse
 import json
@@ -54,62 +59,81 @@ def _write_jsonl(lines, out_path):
 # --------------------------------------------------------------------------- #
 # HF dataset id + the splits we emit per variant (matches VARIANT_SPLITS in the
 # evaluator; "train" is skipped — grounding is test-only).
+# variant -> (HF dataset id, [(output split name, HF split name), ...]).
+# The output basename uses "val"; jxu124 names that HF split "validation".
 REFCOCO_SOURCES = {
-    "refcoco": ("jxu124/refcoco", ["val", "testA", "testB"]),
-    "refcocoplus": ("jxu124/refcocoplus", ["val", "testA", "testB"]),
-    "refcocog": ("jxu124/refcocog", ["val", "test"]),
+    "refcoco": ("jxu124/refcoco",
+                [("val", "validation"), ("testA", "test"), ("testB", "testB")]),
+    "refcocoplus": ("jxu124/refcocoplus",
+                    [("val", "validation"), ("testA", "test"), ("testB", "testB")]),
+    "refcocog": ("jxu124/refcocog",
+                 [("val", "validation"), ("test", "test")]),
 }
 
 
 def build_refcoco(out_dir, variants, hf_cache=None):
     """Emit ``<variant>_<split>.jsonl`` for each RefCOCO variant/split.
 
-    jxu124 rows carry ``image_id``, ``bbox`` ([x,y,w,h], COCO-native), ``ref_id``
-    and a ``sentences`` list ([{sent/raw, sent_id}, ...]); each sentence becomes
-    one line. ``file_name`` is derived from ``image_id`` (all three variants use
-    COCO train2014), which reproduces the original annotations exactly.
+    jxu124 rows carry ``image_id``, ``ref_id``, a ``sentences`` list
+    ([{sent/raw, sent_id}, ...]) and both a top-level ``bbox`` in *xyxy* and the
+    original COCO annotation under ``raw_anns``. We take the box from
+    ``raw_anns["bbox"]`` (COCO-native ``[x, y, w, h]``) — NOT the top-level
+    ``bbox`` (which is ``[x1, y1, x2, y2]``) — and expand one line per sentence.
+    ``file_name`` is derived from ``image_id`` (all three variants use COCO
+    train2014). Verified to reproduce ``data/refcoco/*.jsonl`` exactly.
     """
     from datasets import load_dataset  # lazy: only needed for this subcommand
 
     for variant in variants:
         hf_id, splits = REFCOCO_SOURCES[variant]
-        for split in splits:
-            ds = load_dataset(hf_id, split=split, cache_dir=hf_cache)
+        for out_split, hf_split in splits:
+            ds = load_dataset(hf_id, split=hf_split, cache_dir=hf_cache)
             lines = []
             for row in ds:
                 image_id = int(row["image_id"])
                 file_name = f"COCO_train2014_{image_id:012d}.jpg"
-                bbox = [float(v) for v in row["bbox"]]  # [x, y, w, h]
+                bbox = [float(v) for v in json.loads(row["raw_anns"])["bbox"]]
                 for s in row["sentences"]:
                     sent = (s.get("sent") or s.get("raw") or "").strip()
                     if not sent:
                         continue
                     lines.append({
-                        "variant": variant, "split": split,
+                        "variant": variant, "split": out_split,
                         "image_id": image_id, "file_name": file_name,
                         "bbox": bbox, "sent": sent,
                         "ref_id": int(row["ref_id"]),
                         "sent_id": int(s.get("sent_id", -1)),
                     })
-            _write_jsonl(lines, Path(out_dir) / f"{variant}_{split}.jsonl")
+            _write_jsonl(lines, Path(out_dir) / f"{variant}_{out_split}.jsonl")
 
 
 # --------------------------------------------------------------------------- #
 # ReferItGame / RefCLEF  (lichengunc/refer release: refs.p + instances.json)
 # --------------------------------------------------------------------------- #
-def build_referit(refer_dir, out_dir, splits=("test", "val")):
+def build_referit(refer_dir, out_dir, splits=("test", "val"), split_by="berkeley"):
     """Emit ``referit_<split>.jsonl`` from the RefCLEF ``refer`` annotations.
 
-    Expects the standard ``refer`` layout under ``refer_dir``:
-      ``refs(unc).p``   — pickled list of refs (ref_id, image_id, split,
-                          sentences[{sent, sent_id}], ann_id)
-      ``instances.json`` — {"annotations":[{id, bbox:[x,y,w,h]}...],
-                            "images":[{id, file_name}...]}
+    The paper (Appendix A.1) uses the **RefCLEF/Berkeley test split (65,193
+    expressions)**, so ``split_by`` defaults to ``berkeley`` (not ``unc``).
+
+    Expects the standard ``refer`` layout (lichengunc/refer) under ``refer_dir``:
+      ``refs(<split_by>).p`` — pickled list of refs (ref_id, image_id, split,
+                               sentences[{sent, sent_id}], ann_id)
+      ``instances.json``     — {"annotations":[{id, bbox:[x,y,w,h]}...],
+                               "images":[{id, file_name}...]}
     ReferItGame images are RefCLEF/SAIAPR; ``file_name`` is ``{image_id}.jpg``.
+
+    NOTE: unlike the refcoco/vg builders, this one is NOT byte-verified in this
+    refactor copy — the refer RefCLEF annotations are not present on disk and the
+    only accessible HF mirror (jxu124/refclef-benchmark) bundles images and is too
+    heavy to pull here. The box/file-name/split facts were confirmed against the
+    existing ``data/referit/referit_test.jsonl`` (65,193 / Berkeley): bbox is the
+    COCO-native ``[x,y,w,h]`` annotation box and ``file_name`` is ``{image_id}.jpg``.
+    Validate a rebuild by diffing against that file before relying on it.
     """
     import pickle
 
-    refs = pickle.load(open(Path(refer_dir) / "refs(unc).p", "rb"))
+    refs = pickle.load(open(Path(refer_dir) / f"refs({split_by}).p", "rb"))
     inst = json.load(open(Path(refer_dir) / "instances.json"))
     ann_bbox = {a["id"]: [float(v) for v in a["bbox"]] for a in inst["annotations"]}
 
@@ -219,9 +243,11 @@ def main():
 
     pt = sub.add_parser("referit", help="ReferItGame/RefCLEF from the refer release")
     pt.add_argument("--refer-dir", default="data/referit/refer",
-                    help="dir with refs(unc).p + instances.json")
+                    help="dir with refs(<split_by>).p + instances.json")
     pt.add_argument("--out-dir", default="data/referit")
     pt.add_argument("--splits", nargs="+", default=["test", "val"])
+    pt.add_argument("--split-by", default="berkeley", choices=["berkeley", "unc"],
+                    help="RefCLEF split convention (paper uses berkeley)")
 
     pv = sub.add_parser("vg", help="Visual Genome seeded sample")
     pv.add_argument("--raw", default="data/visual_genome/raw")
@@ -239,7 +265,8 @@ def main():
     if args.cmd == "refcoco":
         build_refcoco(args.out_dir, args.variants, hf_cache=args.hf_cache)
     elif args.cmd == "referit":
-        build_referit(args.refer_dir, args.out_dir, splits=tuple(args.splits))
+        build_referit(args.refer_dir, args.out_dir, splits=tuple(args.splits),
+                      split_by=args.split_by)
     elif args.cmd == "vg":
         build_vg(args.raw, args.out, args.img_dir, n_images=args.n_images,
                  max_regions_per_image=args.max_regions_per_image,

@@ -1,4 +1,4 @@
-defaults: !include /workspace/PAL/configs/default.yaml
+defaults: !include ../../default.yaml
 
 overrides:
     # CSA (closed-form CCA) sim_dim=512, ViT-L + RoBERTa-Large (both 1024d).

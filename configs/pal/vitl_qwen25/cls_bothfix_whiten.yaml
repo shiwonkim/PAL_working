@@ -1,0 +1,81 @@
+defaults: !include ../../default.yaml
+
+# BOTH-LEARNABLE CLS/2D + text_feature_transform=none (does whitening help
+# learnable anchors? PARAM: learned+whitening best). Was:  swap the encoder-only sentence-transformer (RoBERTa-
+# large) for a DECODER-ONLY causal LLM (Qwen2.5-0.5B), keeping DINOv2 ViT-L.
+# Prior work (STRUCTURE: raw Llama; SAIL/SOTAlign: decoder-LLM embedders) shows
+# the text encoder is the dominant driver and the diversified axis; PAL currently
+# only has encoder-only ST text, so decoder-only is the family gap to close.
+# Raw Qwen2.5-0.5B matches STRUCTURE's raw-LLM approach and gives clean per-layer
+# hidden states (embedder wrappers do not); Qwen3 is unusable (transformers
+# 4.45.2 doesn't recognize the arch). DINOv2 ViT-L vision cache is reused; only
+# Qwen text features are extracted. No (23,24) pin -> mutual-kNN layer selection.
+overrides:
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"
+
+    features:
+        dataset: "coco"
+        batch_size: 64
+        num_workers: 0
+        # Pin (23, 23): mutual-kNN selected (22, 23) but the DINOv2 image-token
+        # cache only exists for layer 23, and extracting a new image layer hits a
+        # bug in the extraction path (under debug). (23, 23) scored 0.0930 vs the
+        # (22, 23) optimum 0.0937 — 0.7% apart, effectively identical — so pinning
+        # image 23 (cached) sidesteps the extraction while keeping the selected
+        # text layer 23. Skips layer selection.
+        layer_img: 23
+        layer_txt: 23
+        # Decoder-only causal LLM: use last-token pooling (the conventional choice
+        # for decoder LLMs — only the final token attends to the full sequence)
+        # for the mutual-kNN layer-selection features, instead of the default avg.
+        # The tokenizer left-pads, so the last position IS the real last token.
+        # Only affects layer selection; token-level PAL/CAP uses all tokens.
+        pool_txt: "last"
+
+    layer_selection:
+        best_only: true
+        last_only: false
+
+    training:
+        token_level: false
+        fix_anchors: true            # symmetric: BOTH frozen (ASIF), no training
+        text_feature_transform: "whiten"
+        image_feature_transform: "whiten"            # CLS/2D, both-learnable (sample-level)
+        early_stopping_patience: 50
+        early_stopping_min_delta: 1.0e-4
+
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+            pool_temperature: 0.03
+            projector_dim: 0
+            fix_anchors: true
+
+        batch_size: 4096
+
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
+    evaluation:
+        token_level_zero_shot: true
+        zero_shot_datasets:
+            - "stl10"
+            - "cifar100"
+            - "caltech101"
+            - "dtd"
+            - "eurosat"
+        retrieval_datasets:
+            - "flickr30"
+            - "coco_karpathy"

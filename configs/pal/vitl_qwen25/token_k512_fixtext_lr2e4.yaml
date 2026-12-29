@@ -1,0 +1,65 @@
+defaults: !include ../../default.yaml
+
+# Diagnostic variant of token_k512_fixtext: LR finder OFF, fixed learning_rate
+# = 2e-4 (matching the main RoBERTa PAL recipe), to disambiguate whether the
+# fixtext run's near-chance loss under the finder-suggested 3.81e-5 is an LR
+# artefact (flat finder landscape -> too-small LR) or genuine (random fixed text
+# anchors give weak targets). Everything else identical to token_k512_fixtext.
+overrides:
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"
+
+    features:
+        dataset: "coco"
+        batch_size: 64
+        num_workers: 0
+        layer_img: 23
+        layer_txt: 23
+        pool_txt: "last"
+
+    layer_selection:
+        best_only: true
+        last_only: false
+
+    training:
+        token_level: true
+
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+            pool_temperature: 0.03
+            projector_dim: 0
+
+        fix_anchors_modality: "text"
+
+        # Diagnostic: skip the LR finder, use the main PAL LR directly.
+        use_lr_finder: false
+        learning_rate: 2.0e-4
+
+        batch_size: 4096
+
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
+    evaluation:
+        token_level_zero_shot: true
+        zero_shot_datasets:
+            - "stl10"
+            - "cifar100"
+            - "caltech101"
+            - "dtd"
+            - "eurosat"
+        retrieval_datasets:
+            - "flickr30"
+            - "coco_karpathy"

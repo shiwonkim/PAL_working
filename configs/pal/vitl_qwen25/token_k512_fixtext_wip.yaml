@@ -1,0 +1,76 @@
+defaults: !include ../../default.yaml
+
+# Asymmetric fixed-text anchor + text-feature WHITEN conditioning.
+# Identical to token_k512_fixtext EXCEPT text_feature_transform: whiten, which
+# fits a fixed whiten transform on the train text anchor (last-token) distribution and applies
+# it to the frozen text anchors AND the text-layer input (CAP runs in the
+# conditioned, de-anisotropised space). Motivation: raw Qwen last-token anchors
+# are collapsed (|cos|~0.81); whiten brings them toward the learned-anchor geometry.
+# Identical to vitl_qwen25/token_k512 (DINOv2 ViT-L x Qwen2.5-0.5B, token-level
+# ASP/CAP, K=512, tau 0.03, projection-free, pin (23, 23), pool_txt last) EXCEPT
+# the TEXT anchors are frozen, data-paired (512 captions randomly sampled from
+# the train set, reduced by last-token to match pool_txt="last"), while the IMAGE
+# anchors stay learnable. Set via fix_anchors_modality: "text" — no other change,
+# so the SAME feature caches (DINOv2 vit_l layer 23 image tokens + Qwen2.5 layer
+# 23 text tokens) are reused; nothing is re-extracted.
+overrides:
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"
+
+    features:
+        dataset: "coco"
+        batch_size: 64
+        num_workers: 0
+        layer_img: 23
+        layer_txt: 23
+        pool_txt: "last"
+
+    layer_selection:
+        best_only: true
+        last_only: false
+
+    training:
+        token_level: true
+
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+            pool_temperature: 0.03
+            projector_dim: 0
+            anchor_similarity: "ip"
+
+        # Asymmetric freeze: only the text anchors are fixed (data-paired,
+        # last-token). Image anchors remain learnable. (topk / sim_exponent stay
+        # OFF — those are the K=82K tractability trick, not used at matched K=512.)
+        fix_anchors_modality: "text"
+        early_stopping_patience: 50
+        early_stopping_min_delta: 1.0e-4   # stop at convergence
+        text_feature_transform: "whiten"   # none | center | whiten
+
+        batch_size: 4096
+
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
+    evaluation:
+        token_level_zero_shot: true
+        zero_shot_datasets:
+            - "stl10"
+            - "cifar100"
+            - "caltech101"
+            - "dtd"
+            - "eurosat"
+        retrieval_datasets:
+            - "flickr30"
+            - "coco_karpathy"

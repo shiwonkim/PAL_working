@@ -22,7 +22,7 @@ from torchinfo import summary
 from tqdm import tqdm, trange
 
 from src.models.alignment.alignment_factory import AlignmentFactory
-from src.utils.checkpoint import load_alignment_layer, serialize_alignment_layer
+from src.utils.checkpoint import serialize_alignment_layer
 from src.features.feature_spec import FeatureSpec
 from src.features.feature_store import FeatureStore
 from src.training.optim.optimizer import get_optimizer_type
@@ -84,10 +84,6 @@ class PreparedFeatures:
     text_mask_val: Optional[torch.Tensor]
     additional_image_features: Optional[torch.Tensor]
     additional_text_features: Optional[torch.Tensor]
-    # Image-side padding mask (True=valid). None for image (ViT: all tokens valid);
-    # set only when the image side is audio (BEATs, short clips zero-padded).
-    image_mask_train: Optional[torch.Tensor] = None
-    image_mask_val: Optional[torch.Tensor] = None
 
 
 class AlignmentTrainer(Trainer):
@@ -131,11 +127,6 @@ class AlignmentTrainer(Trainer):
         self.run_id = config.get("run_id")
         self.llm_model_name = llm_model_name
         self.lvm_model_name = lvm_model_name
-        # Stage 1: the "image side" of the alignment can be audio (BEATs). Opt-in via
-        # features.x_modality="audio"; default "image" leaves the image–text path
-        # untouched. The audio encoder checkpoint/cache name comes from aud_model_name.
-        self.x_modality = self.config["features"].get("x_modality", "image")
-        self.aud_model_name = self.config["features"].get("aud_model_name", lvm_model_name)
         self.eval_zero_shot_datasets = eval_zero_shot_datasets
         self.eval_retrieval_datasets = eval_retrieval_datasets
 
@@ -161,6 +152,18 @@ class AlignmentTrainer(Trainer):
         # do garbage collection
         gc.collect()
         torch.cuda.empty_cache()
+
+    def _ckpt_run_dir(self, layer_comb, layer_comb_score):
+        """Checkpoint run directory. Canonical: results/<run_id>/ (run_id encodes
+        the seed). Legacy fallback (no run_id): the old wandb.run.name +
+        "(img, txt)_score_seed" layout."""
+        if self.run_id:
+            return self.save_path / self.run_id
+        return (
+            self.save_path
+            / wandb.run.name
+            / f"{layer_comb}_{layer_comb_score:.4f}_seed{self.config['random_state']}"
+        )
 
     @staticmethod
     def get_model_name(m_name: str):
@@ -258,23 +261,14 @@ class AlignmentTrainer(Trainer):
             logger.debug('Loaded "df_alignment" from disk.')
         else:
             if self.config["layer_selection"]["type"] == "random":
-                n_sel = min(
-                    self.config["layer_selection"]["n_samples"],
+                sel_samples = np.random.choice(
                     image_features.shape[0],
+                    min(
+                        self.config["layer_selection"]["n_samples"],
+                        image_features.shape[0],
+                    ),
+                    replace=False,
                 )
-                # Opt-in reproducible sampling: with a seed the chosen rows (hence
-                # the mutual-kNN layer pick) are deterministic across machines —
-                # needed for the two-server Stage-1 pin. Absent a seed this falls
-                # back to the legacy global-RNG behavior (main runs unchanged).
-                _sel_seed = self.config["layer_selection"].get("seed")
-                if _sel_seed is not None:
-                    sel_samples = np.random.default_rng(_sel_seed).choice(
-                        image_features.shape[0], n_sel, replace=False
-                    )
-                else:
-                    sel_samples = np.random.choice(
-                        image_features.shape[0], n_sel, replace=False
-                    )
             else:
                 raise ValueError(
                     f"Unknown layer selection type: {self.config['layer_selection']['type']}"
@@ -488,40 +482,21 @@ class AlignmentTrainer(Trainer):
         train_loader = self._subsampled_loader(self.train_dataset, max_train)
         val_loader = self._subsampled_loader(self.val_dataset, max_val)
 
-        # Token-level (pool=none) specs pinned at the selected layers. The "image
-        # side" follows x_modality (image or audio); audio uses layer_aud/clip tag.
+        # Token-level (pool=none) specs pinned at the selected layers.
         img_spec = FeatureSpec.for_training(
-            self.config, self.x_modality, layer_index=img_layer_idx
+            self.config, "image", layer_index=img_layer_idx
         )
         txt_spec = FeatureSpec.for_training(
             self.config, "text", layer_index=txt_layer_idx
         )
-        is_audio = self.x_modality == "audio"
-
-        def _dataset_name(loader):
-            ds = loader.dataset
-            return ds.name if hasattr(ds, "name") else type(ds).__name__
 
         def _img(loader, split, n):
-            suffix = img_spec.cache_suffix(split, subsample_n=n)
-            if is_audio:
-                return self.feature_store.get_audio_features(
-                    loader=loader, aud_model_name=self.aud_model_name,
-                    suffix=suffix, pool=img_spec.pool, layer_index=img_spec.layer_index,
-                )
             return self.get_image_features(
-                loader=loader, lvm_model_name=self.lvm_model_name,
-                suffix=suffix, pool=img_spec.pool, layer_index=img_spec.layer_index,
-            )
-
-        def _img_mask(loader, split, n):
-            # Image (ViT) uses all tokens -> no mask. Audio: load the sidecar saved
-            # by get_audio_features (None when padding-free, e.g. Clotho).
-            if not is_audio:
-                return None
-            return self.feature_store.load_audio_mask(
-                self.aud_model_name, _dataset_name(loader),
-                img_spec.cache_suffix(split, subsample_n=n),
+                loader=loader,
+                lvm_model_name=self.lvm_model_name,
+                suffix=img_spec.cache_suffix(split, subsample_n=n),
+                pool=img_spec.pool,
+                layer_index=img_spec.layer_index,
             )
 
         def _txt(loader, split, n):
@@ -544,11 +519,9 @@ class AlignmentTrainer(Trainer):
             "img_train": _img(train_loader, "train", max_train),
             "txt_train": _txt(train_loader, "train", max_train),
             "txt_mask_train": _mask(train_loader, "train", max_train),
-            "img_mask_train": _img_mask(train_loader, "train", max_train),
             "img_val": _img(val_loader, "val", max_val),
             "txt_val": _txt(val_loader, "val", max_val),
             "txt_mask_val": _mask(val_loader, "val", max_val),
-            "img_mask_val": _img_mask(val_loader, "val", max_val),
         }
 
     def _load_or_build_text_mask(
@@ -564,54 +537,28 @@ class AlignmentTrainer(Trainer):
         img_layer_idx: int,
         txt_layer_idx: int,
     ):
-        """Load (or extract) token features + masks for a retrieval eval set.
+        """Load (or extract) token features + text mask for a retrieval eval set.
 
         Pool/layer are passed explicitly to FeatureStore (token-level specs) with
         a distinct ``eval-*`` suffix so it does not collide with training caches.
-
-        Returns ``(img_feats, txt_feats, txt_mask, x_mask)``. ``x_mask`` is the
-        non-text side's padding mask (True=valid): the audio padding mask when
-        ``x_modality == "audio"``, else None. It is also None for an audio eval set
-        with no padding at all -- Clotho clips are all >= clip_seconds so the
-        waveform transform only crops, and ``get_audio_features`` writes no sidecar.
-        A missing mask means "all tokens valid", NOT an error (agreed protocol).
         """
-        is_audio = self.x_modality == "audio"
-        # The non-text side follows x_modality, so audio reads layer_aud / pool_aud
-        # and gets the -c{clip_seconds} cache tag (mirrors the training path in
-        # _load_token_features_for_layer).
         img_spec = FeatureSpec.for_retrieval(
-            self.config, self.x_modality, layer_index=img_layer_idx
+            self.config, "image", layer_index=img_layer_idx
         )
         txt_spec = FeatureSpec.for_retrieval(
             self.config, "text", layer_index=txt_layer_idx
         )
-        ds = eval_loader.dataset
-        ds_name = ds.name if hasattr(ds, "name") else type(ds).__name__
         # Eval cache MUST stay aligned 1:1 with the eval text cache (same row
         # count) because the retrieval per-batch loop slices both with a shared
         # `i` index. Disable image dedup here.
-        x_mask = None
-        if is_audio:
-            img_feats = self.feature_store.get_audio_features(
-                loader=eval_loader,
-                aud_model_name=self.aud_model_name,
-                suffix=img_spec.cache_suffix("eval"),
-                pool=img_spec.pool,
-                layer_index=img_spec.layer_index,
-            )
-            x_mask = self.feature_store.load_audio_mask(
-                self.aud_model_name, ds_name, img_spec.cache_suffix("eval")
-            )
-        else:
-            img_feats = self.get_image_features(
-                loader=eval_loader,
-                lvm_model_name=self.lvm_model_name,
-                suffix=img_spec.cache_suffix("eval"),
-                pool=img_spec.pool,
-                layer_index=img_spec.layer_index,
-                allow_image_dedup=False,
-            )
+        img_feats = self.get_image_features(
+            loader=eval_loader,
+            lvm_model_name=self.lvm_model_name,
+            suffix=img_spec.cache_suffix("eval"),
+            pool=img_spec.pool,
+            layer_index=img_spec.layer_index,
+            allow_image_dedup=False,
+        )
         txt_feats = self.get_text_features(
             loader=eval_loader,
             llm_model_name=self.llm_model_name,
@@ -624,7 +571,7 @@ class AlignmentTrainer(Trainer):
             llm_model_name=self.llm_model_name,
             suffix=txt_spec.cache_suffix("eval"),
         )
-        return img_feats, txt_feats, txt_mask, x_mask
+        return img_feats, txt_feats, txt_mask
 
     def prepare_features(
         self,
@@ -971,8 +918,6 @@ class AlignmentTrainer(Trainer):
         token_level = self.token_level
         layer_text_mask_train = None
         layer_text_mask_val = None
-        layer_image_mask_train = None
-        layer_image_mask_val = None
         if token_level:
             # Free the all-layer pooled caches (train-cls / train-avg) and their
             # layer-slice views BEFORE loading the token features. The override
@@ -1001,8 +946,6 @@ class AlignmentTrainer(Trainer):
             layer_text_features_val = token_bundle["txt_val"]
             layer_text_mask_train = token_bundle["txt_mask_train"]
             layer_text_mask_val = token_bundle["txt_mask_val"]
-            layer_image_mask_train = token_bundle["img_mask_train"]
-            layer_image_mask_val = token_bundle["img_mask_val"]
 
             # Apply drop_duplicates to token features so the token
             # path matches the CLS path's caption-image dedup
@@ -1031,9 +974,6 @@ class AlignmentTrainer(Trainer):
                 layer_text_mask_train = _apply_if_full(
                     layer_text_mask_train, full_train_n, sel_train_indices
                 )
-                layer_image_mask_train = _apply_if_full(
-                    layer_image_mask_train, full_train_n, sel_train_indices
-                )
             if sel_val_indices is not None:
                 full_val_n = len(sel_val_indices)
                 layer_image_features_val = _apply_if_full(
@@ -1044,9 +984,6 @@ class AlignmentTrainer(Trainer):
                 )
                 layer_text_mask_val = _apply_if_full(
                     layer_text_mask_val, full_val_n, sel_val_indices
-                )
-                layer_image_mask_val = _apply_if_full(
-                    layer_image_mask_val, full_val_n, sel_val_indices
                 )
 
             # NOTE: in token_level mode the `_load_token_features_for_layer`
@@ -1073,8 +1010,6 @@ class AlignmentTrainer(Trainer):
                     layer_text_features_train = layer_text_features_train[valid]
                     if layer_text_mask_train is not None:
                         layer_text_mask_train = layer_text_mask_train[valid]
-                    if layer_image_mask_train is not None:
-                        layer_image_mask_train = layer_image_mask_train[valid]
 
             logger.debug(
                 f"TOKEN TRAIN - img: {tuple(layer_image_features_train.shape)}, "
@@ -1217,8 +1152,6 @@ class AlignmentTrainer(Trainer):
             text_mask_val=layer_text_mask_val,
             additional_image_features=layer_additional_image_features,
             additional_text_features=layer_additional_text_features,
-            image_mask_train=layer_image_mask_train,
-            image_mask_val=layer_image_mask_val,
         )
 
     def fit(
@@ -1256,8 +1189,6 @@ class AlignmentTrainer(Trainer):
         layer_text_features_val = prepared.text_features_val
         layer_text_mask_train = prepared.text_mask_train
         layer_text_mask_val = prepared.text_mask_val
-        layer_image_mask_train = prepared.image_mask_train
-        layer_image_mask_val = prepared.image_mask_val
         layer_additional_image_features = prepared.additional_image_features
         layer_additional_text_features = prepared.additional_text_features
         token_level = self.token_level
@@ -1301,121 +1232,6 @@ class AlignmentTrainer(Trainer):
             alignment_image.set_modality("image")
         if hasattr(alignment_text, "set_modality"):
             alignment_text.set_modality("text")
-
-        # Stage 1 `aud_txtfix` (3.2): reuse the image–text checkpoint's TEXT side
-        # verbatim and freeze it, so audio aligns to the SAME text anchors images
-        # did (the shared-anchor bridge). Opt-in via training.init_text_anchors_from
-        # = <bl_raw ckpt>; absent it, text stays random-init + trainable (= aud_sep
-        # 3.1, byte-identical to before). We load bl_raw's alignment_text and copy
-        # its full state (A_T0 anchors + any feature_transform) so A_T == A_T0
-        # exactly, then freeze EVERY text param (spec §3.2); the optimiser's
-        # requires_grad filter then trains only the audio side.
-        self._frozen_text_anchors_ref = None
-        self._cov_reg = None
-        init_text_from = self.config["training"].get("init_text_anchors_from")
-        if init_text_from:
-            if self.config["training"].get("fix_anchors_modality") or self.config[
-                "training"
-            ].get("fix_anchors", False):
-                raise ValueError(
-                    "init_text_anchors_from is incompatible with "
-                    "fix_anchors / fix_anchors_modality."
-                )
-            _ck = torch.load(init_text_from, map_location="cpu", weights_only=False)
-            _src_text = load_alignment_layer(_ck["alignment_text"], "text", "cpu")
-            alignment_text.load_state_dict(_src_text.state_dict())
-            # 3.2 aud_txtfix FREEZES (freeze_text_anchors default True); 3.3c aud_txtcov
-            # keeps A_T0 as INIT but trains it under a covariance keep-penalty.
-            if self.config["training"].get("freeze_text_anchors", True):
-                for _p in alignment_text.parameters():
-                    _p.requires_grad_(False)
-                self._frozen_text_anchors_ref = alignment_text.anchors.detach().clone()
-                logger.info(
-                    f"3.2 aud_txtfix: loaded + froze text anchors A_T0 "
-                    f"{tuple(self._frozen_text_anchors_ref.shape)} from {init_text_from}"
-                )
-            else:
-                logger.info(f"loaded text anchors A_T0 (trainable) from {init_text_from}")
-            # §3.3c aud_txtcov: covariance keep-penalty on the (trainable) text anchors.
-            # L = InfoNCE + λ·L_keep/δ², L_keep = mean_k (â_k-â_k0)ᵀ Σ_T (â_k-â_k0),
-            # δ = ratio·σ (ratio set by the calibration sweep). λ=1.
-            if self.config["training"].get("text_anchor_reg") == "cov":
-                _st = torch.load(
-                    self.config["training"]["cov_stats_path"], weights_only=False
-                )
-                _ratio = self.config["training"].get("text_anchor_reg_ratio")
-                if _ratio is None:
-                    raise ValueError(
-                        "text_anchor_reg=cov needs training.text_anchor_reg_ratio "
-                        "(δ = ratio·σ); pick it from the perturbation sweep table."
-                    )
-                _delta = float(_ratio) * _st["sigma_mean"]
-                _lam = float(self.config["training"].get("text_anchor_reg_lambda", 1.0))
-                self._cov_reg = {
-                    "Sigma": _st["Sigma_T"].float().to(self.device),
-                    "mu": _st["mu_hat"].float().to(self.device),
-                    "ref": F.normalize(
-                        alignment_text.anchors.detach(), dim=-1
-                    ).to(self.device),
-                    "delta": _delta, "sigma": _st["sigma_mean"],
-                    "ratio": float(_ratio), "lam": _lam,
-                }
-                self._cov_step = 0
-                logger.info(
-                    f"3.3c aud_txtcov: cov keep-penalty ratio={_ratio} "
-                    f"σ={_st['sigma_mean']:.4f} δ={_delta:.5f} λ={_lam}"
-                )
-
-        # Asymmetric fixed-anchor ablation: freeze ONLY one modality's anchors
-        # (data-paired, ASIF-style) and train the other normally. This is NOT the
-        # symmetric `fix_anchors` short-circuit below — here there ARE trainable
-        # params (the learnable modality), so we install + freeze one side and
-        # then fall through to the normal optimisation loop.
-        fix_modality = self.config["training"].get("fix_anchors_modality")
-        if fix_modality in ("image", "text"):
-            if self.config["training"].get("fix_anchors", False):
-                raise ValueError(
-                    "Set either fix_anchors (symmetric, both frozen) or "
-                    "fix_anchors_modality (asymmetric, one frozen) — not both."
-                )
-            self._install_fixed_anchor_set(
-                alignment_image=alignment_image,
-                alignment_text=alignment_text,
-                fixed_modalities={fix_modality},
-                image_features_train=layer_image_features_train,
-                text_features_train=layer_text_features_train,
-                text_mask_train=layer_text_mask_train,
-            )
-        elif self.config["training"].get("text_feature_transform", "none") in (
-            "center",
-            "whiten",
-        ) or self.config["training"].get("image_feature_transform", "none") in (
-            "center",
-            "whiten",
-        ):
-            # Both-learnable (no fixed modality) + feature conditioning on the
-            # LEARNABLE side(s), text and/or image (PARAM whitens each space with
-            # its own stats). Anchors stay learnable (trained in the conditioned
-            # space). Tests whether whitening helps when anchors can adapt.
-            _tmode = self.config["training"].get("text_feature_transform", "none")
-            _imode = self.config["training"].get("image_feature_transform", "none")
-            if _tmode in ("center", "whiten"):
-                _reduce = (
-                    "last" if self.config["features"].get("pool_txt") == "last" else "mean"
-                )
-                _m, _W = self._fit_feature_transform(
-                    layer_text_features_train, layer_text_mask_train, _tmode, _reduce
-                )
-                alignment_text.set_feature_transform(_m, _W)
-            if _imode in ("center", "whiten"):
-                _m, _W = self._fit_feature_transform(
-                    layer_image_features_train, None, _imode, "mean"
-                )
-                alignment_image.set_feature_transform(_m, _W)
-            logger.info(
-                f"both-learnable transform text={_tmode}/image={_imode}: "
-                f"conditioned learnable input(s); anchors learnable"
-            )
 
         # ASIF-style fixed-anchor baseline (Flavor A): install frozen anchors
         # sampled from ground-truth pairs and skip training entirely. With
@@ -1486,15 +1302,9 @@ class AlignmentTrainer(Trainer):
             logger.debug(f"LR finder complete. Using learning rate: {optimal_lr}")
             self.config["training"]["learning_rate"] = optimal_lr
 
-        # Filter by requires_grad so a frozen modality (asymmetric ablation) is
-        # not handed to the optimiser. Normal runs have every param trainable, so
-        # this is a no-op for them.
-        params = [
-            p
-            for p in list(alignment_image.parameters())
-            + list(alignment_text.parameters())
-            if p.requires_grad
-        ]
+        params = list(alignment_image.parameters()) + list(
+            alignment_text.parameters()
+        )
         if hasattr(self.loss, "logit_scale"):
             params += list(self.loss.parameters())
 
@@ -1521,7 +1331,6 @@ class AlignmentTrainer(Trainer):
         if self.config["training"]["early_stopping"]:
             early_stopping = EarlyStopping(
                 patience=self.config["training"]["early_stopping_patience"],
-                min_delta=self.config["training"].get("early_stopping_min_delta", 0),
                 log_messages=True,
             )
         best_epoch = 0
@@ -1547,7 +1356,6 @@ class AlignmentTrainer(Trainer):
                 additional_text_features=layer_additional_text_features,
                 wandb_prefix=f"{layer_comb_str}/",
                 text_mask=layer_text_mask_train,
-                image_mask=layer_image_mask_train,
             )
             train_step += steps
 
@@ -1561,7 +1369,6 @@ class AlignmentTrainer(Trainer):
                     alignment_text=alignment_text,
                     wandb_prefix=f"{layer_comb_str}/",
                     text_mask=layer_text_mask_val,
-                    image_mask=layer_image_mask_val,
                 )
             pbar.set_description(
                 f"Train loss: {train_loss:.4f}, Val loss: {val_loss:.4f}"
@@ -1587,12 +1394,6 @@ class AlignmentTrainer(Trainer):
             alignment_image.load_state_dict(best_weights_alignment_image)
             alignment_text.load_state_dict(best_weights_alignment_text)
 
-        # aud_txtfix (3.2): verify the frozen text anchors never moved (spec §3.2).
-        if self._frozen_text_anchors_ref is not None:
-            assert torch.equal(
-                alignment_text.anchors.detach().cpu(), self._frozen_text_anchors_ref
-            ), "aud_txtfix: text anchors A_T drifted from A_T0 — they were not frozen"
-
         # save the alignment
         if self.config["training"]["wandb_watch"]:
             wandb.unwatch(models=[alignment_image, alignment_text])
@@ -1617,29 +1418,13 @@ class AlignmentTrainer(Trainer):
                 modality="image",
             ),
             "optimizer": optimizer.state_dict(),
-            "fix_anchors_modality": self.config["training"].get(
-                "fix_anchors_modality"
-            ),
             "config": self.config,
             "loss": self.loss.state_dict(),
         }
-        # seed{random_state} in the dir keeps multi-seed runs of the same config
-        # from overwriting each other on disk (the checkpoint also stores the
-        # seed inside via save_dict["config"], but the path is what prevents
-        # collisions). The "(img, txt)" layer pattern is preserved so eval.py's
-        # layer auto-detect regex still matches.
-        if self.run_id:
-            # Canonical: results/<run_id>/checkpoints/checkpoint-epoch<N>.pth
-            # (run_id already encodes the seed; single layer pair per run).
-            ckpt_run_dir = self.save_path / self.run_id
-        else:
-            ckpt_run_dir = (
-                self.save_path
-                / wandb.run.name
-                / f"{layer_comb}_{layer_comb_score:.4f}_seed{self.config['random_state']}"
-            )
+        # Canonical: results/<run_id>/checkpoints/checkpoint-epoch<N>.pth. eval.py
+        # resolves layer indices from the config (no longer from the ckpt path).
         save_checkpoint(
-            run_dir=ckpt_run_dir,
+            run_dir=self._ckpt_run_dir(layer_comb, layer_comb_score),
             save_dict=save_dict,
             epoch=epoch,
         )
@@ -1649,265 +1434,22 @@ class AlignmentTrainer(Trainer):
         # evaluate_zero_shot_classification. Training ends at the saved checkpoint.
 
     @staticmethod
-    def _pool_anchor_vecs(feats, idx, mask=None, token_reduce="mean"):
+    def _pool_anchor_vecs(feats, idx, mask=None):
         """Select ``idx`` rows and reduce each to a single ``(D,)`` anchor vector.
 
         CLS/pooled features (2D, ``(N, D)``) are already per-sample vectors and
-        returned as-is. Token features (3D, ``(N, T, D)``) are reduced per row by
-        ``token_reduce``:
-
-        - ``"mean"`` (default): mask-aware mean over tokens — the pooled
-          embedding ASIF/encoder text uses as an anchor.
-        - ``"last"``: the final token ``[:, -1, :]`` — the decoder-LLM sentence
-          embedding (``pool_txt="last"``). The tokenizer left-pads (set in
-          text_models), so index ``-1`` is the real last token, matching
-          FeatureStore's ``"last"`` pooling.
-
-        Pooling is chunked over ``idx`` so a large anchor set never materialises
-        the whole ``(K, T, D)`` slice at once (K=82783 token features is ~87 GB);
-        each row reduces independently so chunking is numerically identical.
+        returned as-is. Token features (3D, ``(N, T, D)``) are mean-pooled over
+        tokens (mask-aware for text) into the pooled embedding ASIF uses as an
+        anchor. ``idx`` selects the same rows for image and text so anchor ``k``
+        is a genuine (image, caption) pair.
         """
-        if feats.dim() == 2:
-            return feats[idx].float()  # (K, D) already pooled
-        out = []
-        CH = 2048
-        for s in range(0, len(idx), CH):
-            c = idx[s : s + CH]
-            sel = feats[c].float()  # (c, T, D)
-            if token_reduce == "last":
-                out.append(sel[:, -1, :])  # (c, D) final (real) token
-            elif mask is not None:
-                m = mask[c].float().unsqueeze(-1)  # (c, T, 1)
-                out.append((sel * m).sum(dim=1) / m.sum(dim=1).clamp(min=1))
-            else:
-                out.append(sel.mean(dim=1))  # (c, D)
-        return torch.cat(out, dim=0)  # (K, D)
-
-    def _install_one_fixed(self, layer, feats, mask, anchor_idx, *, reduce, mode):
-        """Pool anchor vecs for ONE modality, optionally condition (center/whiten),
-        and freeze. ``mode="none"`` reproduces the plain ASIF install (pool + set);
-        ``center``/``whiten`` fit the transform (same ``reduce``) and install it on
-        BOTH the anchors (here) and the layer input (forward) for a consistent space.
-        """
-        # WIP (anchor_similarity="ip") keeps anchor magnitude |a_k| as signal, so
-        # do NOT L2-normalize the installed anchors; cosine normalizes anyway.
-        norm = getattr(layer, "anchor_similarity", "cosine") != "ip"
-        vecs = self._pool_anchor_vecs(feats, anchor_idx, mask=mask, token_reduce=reduce)
-        if mode in ("center", "whiten"):
-            mean, W = self._fit_feature_transform(feats, mask, mode, reduce)
-            v = vecs.float() - mean
-            if W is not None:
-                v = v @ W.t()
-            layer.set_anchors_from_data(v, normalize=norm)
-            layer.set_feature_transform(mean, W)
-        else:
-            layer.set_anchors_from_data(vecs, normalize=norm)
-
-    def _install_fixed_anchor_set(
-        self,
-        *,
-        alignment_image,
-        alignment_text,
-        fixed_modalities,
-        image_features_train,
-        text_features_train,
-        text_mask_train,
-    ):
-        """Install frozen, data-paired anchors (ASIF-style) on ``fixed_modalities``
-        (``{"text"}``, ``{"image"}``, or ``{"image","text"}``), each optionally
-        conditioned by its own center/whiten transform (``text_feature_transform`` /
-        ``image_feature_transform``). Shared by the asymmetric (one frozen, other
-        learnable) and symmetric (both frozen = ASIF) paths. anchor-k is a single
-        seeded train row (randperm→sort), so image-anchor-k and text-anchor-k are a
-        genuine GT pair. With transform=none this reproduces the original ASIF
-        install bit-for-bit. Returns ``anchor_idx``.
-        """
-        K = alignment_image.num_anchors
-        n_train = image_features_train.shape[0]
-        if K > n_train:
-            raise ValueError(
-                f"fix_anchors: num_anchors={K} exceeds available train pairs={n_train}"
-            )
-        g = torch.Generator().manual_seed(int(self.config["random_state"]))
-        anchor_idx = torch.randperm(n_train, generator=g)[:K].sort().values
-        tcfg, fcfg = self.config["training"], self.config["features"]
-        log = []
-        if "image" in fixed_modalities:
-            imode = tcfg.get("image_feature_transform", "none")
-            self._install_one_fixed(
-                alignment_image, image_features_train, None, anchor_idx,
-                reduce="mean", mode=imode,
-            )
-            log.append(f"image(tf={imode})")
-        if "text" in fixed_modalities:
-            tmode = tcfg.get("text_feature_transform", "none")
-            if tcfg.get("text_anchor_granularity") == "token":
-                # Token-level fixed anchors: sample K random VALID tokens from the
-                # whole train token pool (mask-defined), NOT one pooled vector per
-                # caption. Matches the ASP granularity (per-token) instead of the
-                # sentence (last/mean) granularity. The whiten/center transform is
-                # fit on the same per-token distribution. No filtering (punct/
-                # function words kept) — minimal granularity-only variant.
-                tsel = tcfg.get("text_token_selection", "random")
-                self._install_token_fixed(
-                    alignment_text, text_features_train, text_mask_train, K,
-                    mode=tmode, selection=tsel,
-                )
-                log.append(f"text(token-level,tf={tmode},sel={tsel})")
-            else:
-                reduce = "last" if fcfg.get("pool_txt") == "last" else "mean"
-                self._install_one_fixed(
-                    alignment_text, text_features_train, text_mask_train, anchor_idx,
-                    reduce=reduce, mode=tmode,
-                )
-                log.append(f"text(reduce={reduce},tf={tmode})")
-        logger.info(
-            f"installed {K} frozen data-paired anchors "
-            f"(seed {self.config['random_state']}): {', '.join(log)}"
-        )
-        return anchor_idx
-
-    def _fit_feature_transform(
-        self, feats, mask, mode, token_reduce, n_rows=8000, eps_ratio=1e-2
-    ):
-        """Fit a center/whiten transform on a train feature/anchor distribution.
-
-        Samples ``n_rows`` captions and reduces each with the SAME per-row
-        reduction used to build the anchors (``token_reduce``: last-token for
-        decoder LLMs, mask-aware mean for encoders) — so the transform conditions
-        the frozen anchors to match the learned-anchor geometry, rather than the
-        (different) all-token distribution. Returns ``(mean, W)``:
-        ``mode="center"`` -> (mean, None); ``"whiten"`` -> ``mean`` + ZCA matrix
-        ``W = U (Λ+εI)^-1/2 Uᵀ`` (ε = eps_ratio·mean eigenvalue). CAP's cosine is
-        invariant to PCA-vs-ZCA (orthogonal rotation), so ZCA is used. When the
-        anchors later move to token granularity, ``token_reduce`` follows and the
-        fit distribution automatically matches the queries too.
-        """
-        g = torch.Generator().manual_seed(int(self.config["random_state"]) + 12345)
-        N = feats.shape[0]
-        ridx = torch.randperm(N, generator=g)[: min(n_rows, N)].sort().values
-        X = self._pool_anchor_vecs(
-            feats, ridx, mask=mask, token_reduce=token_reduce
-        )                                             # (r, D) anchor-space vecs
-        mean = X.mean(0)
-        if mode == "center":
-            return mean, None
-        Xc = X - mean
-        C = (Xc.t() @ Xc) / (Xc.shape[0] - 1)         # (D, D) covariance
-        lam, U = torch.linalg.eigh(C)
-        eps = eps_ratio * lam.mean()
-        W = U @ torch.diag(1.0 / torch.sqrt(lam.clamp(min=0) + eps)) @ U.t()
-        return mean, W
-
-    def _sample_token_vecs(self, feats, mask, n, *, seed_offset):
-        """Sample ``n`` random VALID tokens from the whole token pool → ``(n, D)``.
-
-        ``feats`` ``(N, T, D)`` token features, ``mask`` ``(N, T)`` (1 = valid).
-        The valid ``(row, pos)`` pairs are flattened across all captions and a
-        seeded random subset of size ``n`` is drawn — i.e. per-TOKEN sampling,
-        not per-caption pooling. No type filtering (punct / function words /
-        special tokens all kept; Qwen adds no special tokens anyway). Gathered in
-        row-sorted chunks so the mmap is read front-to-back.
-        """
-        g = torch.Generator().manual_seed(int(self.config["random_state"]) + seed_offset)
-        idx2d = mask.bool().nonzero(as_tuple=False)        # (num_valid, 2): row,pos
-        pick = torch.randperm(idx2d.shape[0], generator=g)[:n]
-        sel = idx2d[pick]
-        sel = sel[torch.argsort(sel[:, 0])]                # row-sorted for mmap
-        rows, poss = sel[:, 0], sel[:, 1]
-        out = torch.empty(len(rows), feats.shape[-1], dtype=torch.float32)
-        CH = 2048
-        for s in range(0, len(rows), CH):
-            r, p = rows[s : s + CH], poss[s : s + CH]
-            block = feats[r].float()                       # (c, T, D)
-            out[s : s + CH] = block[torch.arange(len(r)), p]
-        return out                                         # (n, D)
-
-    def _fit_token_feature_transform(
-        self, feats, mask, mode, n_tokens=8000, eps_ratio=1e-2
-    ):
-        """Fit center/whiten on the per-TOKEN distribution (vs ``_fit_feature_transform``
-        which fits on the per-caption anchor-reduction). Used when the fixed text
-        anchors are sampled at token granularity, so the transform conditions the
-        same space the token queries and token anchors live in. Returns ``(mean, W)``
-        (``W=None`` for center); ZCA as in ``_fit_feature_transform``."""
-        X = self._sample_token_vecs(feats, mask, n_tokens, seed_offset=12345)
-        mean = X.mean(0)
-        if mode == "center":
-            return mean, None
-        Xc = X - mean
-        C = (Xc.t() @ Xc) / (Xc.shape[0] - 1)
-        lam, U = torch.linalg.eigh(C)
-        eps = eps_ratio * lam.mean()
-        W = U @ torch.diag(1.0 / torch.sqrt(lam.clamp(min=0) + eps)) @ U.t()
-        return mean, W
-
-    @staticmethod
-    def _fps(X, K, seed=0):
-        """Farthest-point sampling: greedily pick ``K`` of ``X``'s rows that
-        maximise the minimum pairwise (Euclidean) distance — real data points
-        spread to cover the manifold (vs k-means synthetic centroids). Returns
-        ``(K, D)``."""
-        n = X.shape[0]
-        g = torch.Generator().manual_seed(seed)
-        first = int(torch.randint(n, (1,), generator=g).item())
-        idx = [first]
-        d = torch.cdist(X[first : first + 1], X).squeeze(0)  # (n,)
-        for _ in range(min(K, n) - 1):
-            j = int(d.argmax())
-            idx.append(j)
-            d = torch.minimum(d, torch.cdist(X[j : j + 1], X).squeeze(0))
-        return X[torch.tensor(idx, device=X.device)]
-
-    def _select_token_anchors(self, feats, mask, K, selection, mean, W, *, n_pool=8000):
-        """Build ``K`` fixed token anchors in the (mean/W) transformed space by
-        ``selection``. ``random`` draws K tokens directly; ``kmeans``/``fps`` draw a
-        larger ``n_pool`` and pick K for coverage (the Stage-0 finding: coverage
-        selection matters only AFTER whitening, so selection is done in the
-        transformed space). Returns anchors already in the transformed space."""
-
-        def xf(v):
-            if mean is not None:
-                v = v - mean
-            if W is not None:
-                v = v @ W.t()
-            return v
-
-        if selection == "random":
-            return xf(self._sample_token_vecs(feats, mask, K, seed_offset=0))
-        pool = xf(self._sample_token_vecs(feats, mask, n_pool, seed_offset=0))  # (n_pool, D)
-        seed = int(self.config["random_state"])
-        if selection == "kmeans":
-            from sklearn.cluster import MiniBatchKMeans
-
-            km = MiniBatchKMeans(
-                n_clusters=K, random_state=seed, n_init=3, max_iter=100, batch_size=2048
-            )
-            km.fit(pool.numpy())
-            cen = torch.tensor(km.cluster_centers_, dtype=torch.float32)
-            logger.info(f"token anchors: k-means {K} centroids from {pool.shape[0]} pool")
-            return cen
-        if selection == "fps":
-            dev = self.device if torch.cuda.is_available() else "cpu"
-            a = self._fps(pool.to(dev), K, seed=seed).cpu()
-            logger.info(f"token anchors: FPS {K} points from {pool.shape[0]} pool")
-            return a
-        raise ValueError(f"unknown text_token_selection: {selection}")
-
-    def _install_token_fixed(self, layer, feats, mask, K, *, mode, selection="random"):
-        """Install ``K`` token-level fixed anchors on ``layer``, optionally conditioned
-        (center/whiten) in the per-token space, then freeze. ``selection`` picks HOW
-        the K anchors are chosen from the token pool: ``random`` | ``kmeans`` | ``fps``
-        (kmeans/fps operate in the transformed space for coverage). Token analogue of
-        ``_install_one_fixed`` (which pools one vec per caption)."""
-        norm = getattr(layer, "anchor_similarity", "cosine") != "ip"
-        mean, W = (None, None)
-        if mode in ("center", "whiten"):
-            mean, W = self._fit_token_feature_transform(feats, mask, mode)
-        v = self._select_token_anchors(feats, mask, K, selection, mean, W)
-        layer.set_anchors_from_data(v, normalize=norm)
-        if mean is not None:
-            layer.set_feature_transform(mean, W)
+        sel = feats[idx].float()
+        if sel.dim() == 2:
+            return sel  # (K, D) already pooled
+        if mask is not None:
+            m = mask[idx].float().unsqueeze(-1)  # (K, T, 1)
+            return (sel * m).sum(dim=1) / m.sum(dim=1).clamp(min=1)
+        return sel.mean(dim=1)  # (K, D)
 
     def _install_and_checkpoint_fixed_anchors(
         self,
@@ -1937,17 +1479,27 @@ class AlignmentTrainer(Trainer):
         one reference val pass and writes a normal-format checkpoint — there is
         no optimisation (projection-free + frozen anchors ⇒ no trainable params).
         """
-        # Install BOTH modalities frozen (ASIF) via the shared helper — same seeded
-        # sampling + pooling as the asymmetric path; with transform=none this is
-        # bit-identical to the original ASIF install. Each modality may also be
-        # conditioned (center/whiten) for the de-anisotropised both-fixed variant.
-        anchor_idx = self._install_fixed_anchor_set(
-            alignment_image=alignment_image,
-            alignment_text=alignment_text,
-            fixed_modalities={"image", "text"},
-            image_features_train=image_features_train,
-            text_features_train=text_features_train,
-            text_mask_train=text_mask_train,
+        K = alignment_image.num_anchors
+        n_train = image_features_train.shape[0]
+        if K > n_train:
+            raise ValueError(
+                f"fix_anchors: num_anchors={K} exceeds available train pairs={n_train}"
+            )
+        # Reproducible random subset; the SAME rows for image and text so each
+        # anchor is a real pair (seeded by random_state for run-to-run parity).
+        g = torch.Generator().manual_seed(int(self.config["random_state"]))
+        anchor_idx = torch.randperm(n_train, generator=g)[:K]
+
+        img_anchor_vecs = self._pool_anchor_vecs(image_features_train, anchor_idx)
+        txt_anchor_vecs = self._pool_anchor_vecs(
+            text_features_train, anchor_idx, mask=text_mask_train
+        )
+        alignment_image.set_anchors_from_data(img_anchor_vecs)
+        alignment_text.set_anchors_from_data(txt_anchor_vecs)
+        logger.info(
+            f"fix_anchors: installed {K} frozen data-paired anchors from "
+            f"{n_train} train pairs (seed {self.config['random_state']}); "
+            f"topk={alignment_image.topk}, sim_exponent={alignment_image.sim_exponent}"
         )
 
         # One validation pass for a reference score (no gradient, no training).
@@ -1992,38 +1544,10 @@ class AlignmentTrainer(Trainer):
             "loss": self.loss.state_dict(),
         }
         save_checkpoint(
-            run_dir=self.save_path
-            / wandb.run.name
-            / f"{layer_comb}_{layer_comb_score:.4f}_seed{self.config['random_state']}",
+            run_dir=self._ckpt_run_dir(layer_comb, layer_comb_score),
             save_dict=save_dict,
             epoch=0,
         )
-
-    def _cov_penalty(self, alignment_text):
-        """§3.3c aud_txtcov keep-penalty from the LIVE (normalized) text anchors vs A_T0.
-
-        L_keep = mean_k (â_k - â_k0)ᵀ Σ_T (â_k - â_k0) = mean squared change in the
-        COCO-token↔anchor cosine; split into common-shift (μ̂μ̂ᵀ) + per-token (rest).
-        Returns scaled ``penalty = λ·L_keep/δ²`` plus parts, or None when not aud_txtcov.
-        """
-        c = self._cov_reg
-        if c is None:
-            return None
-        ah = F.normalize(alignment_text.anchors, dim=-1)
-        diff = ah - c["ref"]
-        lkeep = (diff @ c["Sigma"] * diff).sum(-1).mean()
-        common = ((diff @ c["mu"]) ** 2).mean()
-        d2 = c["delta"] ** 2
-        # actual_ratio = √L_keep / σ = the real cosine-change magnitude in σ units
-        # (the penalty is soft, so this can exceed the configured ratio). Target ≤ 0.3,
-        # which is L_keep/δ² ≤ (0.3/ratio)² (= 2.25 at ratio 0.2).
-        actual_ratio = (lkeep.clamp(min=0).sqrt()) / c["sigma"]
-        return {
-            "lkeep": lkeep, "common": common, "pertoken": lkeep - common,
-            "penalty": c["lam"] * lkeep / d2,
-            "lkeep_over_d2": lkeep / d2, "common_over_d2": common / d2,
-            "pertoken_over_d2": (lkeep - common) / d2, "actual_ratio": actual_ratio,
-        }
 
     def train(
         self,
@@ -2039,7 +1563,6 @@ class AlignmentTrainer(Trainer):
         additional_text_features: Optional[torch.Tensor] = None,
         wandb_prefix: str = "",
         text_mask: Optional[torch.Tensor] = None,
-        image_mask: Optional[torch.Tensor] = None,
     ):
         num_samples = image_features.shape[0]
 
@@ -2134,20 +1657,17 @@ class AlignmentTrainer(Trainer):
             text_mask_batch = (
                 text_mask[idx].to(self.device) if text_mask is not None else None
             )
-            image_mask_batch = (
-                image_mask[idx].to(self.device) if image_mask is not None else None
-            )
             if use_grad_ckpt:
                 # use_reentrant=False so checkpointing works even though the
                 # frozen feature inputs don't require grad (only params do).
                 aligned_image_feats = checkpoint(
-                    alignment_image, image_feats, image_mask_batch, use_reentrant=False
+                    alignment_image, image_feats, None, use_reentrant=False
                 )
                 aligned_text_feats = checkpoint(
                     alignment_text, text_feats, text_mask_batch, use_reentrant=False
                 )
             else:
-                aligned_image_feats = alignment_image(image_feats, mask=image_mask_batch)
+                aligned_image_feats = alignment_image(image_feats)
                 aligned_text_feats = alignment_text(text_feats, mask=text_mask_batch)
 
             # additional unimodal data
@@ -2211,9 +1731,6 @@ class AlignmentTrainer(Trainer):
                 **loss_kwargs,
             )
             loss = loss_dict["overall_loss"]
-            _pen = self._cov_penalty(alignment_text)   # §3.3c: None unless aud_txtcov
-            if _pen is not None:
-                loss = loss + _pen["penalty"]
             loss_metric.update(loss, weight=image_feats.size(0))
             loss.backward()
             clip_grad = self.config["training"]["clip_grad"]
@@ -2226,26 +1743,6 @@ class AlignmentTrainer(Trainer):
                     self.loss.logit_scale.clamp_(0, math.log(100))
             if scheduler is not None:
                 scheduler.step()
-
-            # §3.3c 200-step gate: the keep-penalty is soft, so if the anchors blow past
-            # the tolerance this early (L_keep/δ² > 6) the audio loss is overpowering it.
-            # Stop + report so λ can be raised (δ stays). Report-only at step 200 otherwise.
-            if self._cov_reg is not None:
-                self._cov_step = getattr(self, "_cov_step", 0) + 1
-                if self._cov_step == 200:
-                    g = self._cov_penalty(alignment_text)
-                    logger.info(
-                        f"[3.3c step 200] L_keep/δ²={g['lkeep_over_d2'].item():.3f} "
-                        f"actual_ratio={g['actual_ratio'].item():.3f} "
-                        f"common/δ²={g['common_over_d2'].item():.3f} "
-                        f"pertoken/δ²={g['pertoken_over_d2'].item():.3f}"
-                    )
-                    if g["lkeep_over_d2"].item() > 6.0:
-                        raise RuntimeError(
-                            f"3.3c 200-step gate: L_keep/δ²={g['lkeep_over_d2'].item():.2f} > 6 "
-                            f"— audio loss overpowers the keep-penalty at δ=ratio·σ. Stopping; "
-                            f"keep δ (ratio) and raise λ via training.text_anchor_reg_lambda."
-                        )
 
             # speeds up the training by only adding if we have yet to fill up the buffer
             if len(l_aligned_image_feats) * self.train_batch_size < 10_000:
@@ -2363,7 +1860,6 @@ class AlignmentTrainer(Trainer):
         alignment_text: torch.nn.Module,
         wandb_prefix: str = "",
         text_mask: Optional[torch.Tensor] = None,
-        image_mask: Optional[torch.Tensor] = None,
     ):
         num_samples = image_features.shape[0]
 
@@ -2380,12 +1876,7 @@ class AlignmentTrainer(Trainer):
             image_feats = image_feats.float().cuda()
             text_feats = text_feats.float().cuda()
 
-            image_mask_batch = (
-                image_mask[i : i + self.train_batch_size].to(self.device)
-                if image_mask is not None
-                else None
-            )
-            aligned_image_feats = alignment_image(image_feats, mask=image_mask_batch)
+            aligned_image_feats = alignment_image(image_feats)
             text_mask_batch = (
                 text_mask[i : i + self.train_batch_size].to(self.device)
                 if text_mask is not None
@@ -2515,22 +2006,7 @@ class AlignmentTrainer(Trainer):
             wandb.log(log_dict)
         del log_dict
 
-        val_infonce = loss_metric_val.compute().item()
-        # §3.3c: early-stop on (audio val InfoNCE + keep-penalty), but log both parts
-        # and the L_keep/δ² split (report-only — never a hard stop). Non-aud_txtcov
-        # runs return the plain InfoNCE val loss, unchanged.
-        _pen = self._cov_penalty(alignment_text)
-        if _pen is None:
-            return val_infonce
-        logger.info(
-            f"[3.3c val epoch {epoch}] audio_InfoNCE={val_infonce:.4f} "
-            f"penalty={_pen['penalty'].item():.4f} "
-            f"L_keep/δ²={_pen['lkeep_over_d2'].item():.3f} "
-            f"actual_ratio=√Lk/σ={_pen['actual_ratio'].item():.3f} (target ≤ 0.3) "
-            f"common/δ²={_pen['common_over_d2'].item():.3f} "
-            f"pertoken/δ²={_pen['pertoken_over_d2'].item():.3f}"
-        )
-        return val_infonce + _pen["penalty"].item()
+        return loss_metric_val.compute().item()
 
     def evaluate_zero_shot_classification(
         self,
@@ -2930,13 +2406,11 @@ class AlignmentTrainer(Trainer):
                 pin_memory=False,
             )
             eval_text_mask = None
-            eval_x_mask = None
             if token_level_retrieval:
                 (
                     image_features_val,
                     text_features_val,
                     eval_text_mask,
-                    eval_x_mask,
                 ) = self._load_eval_token_features(
                     eval_loader=eval_loader,
                     img_layer_idx=image_layer_idx,
@@ -2960,12 +2434,10 @@ class AlignmentTrainer(Trainer):
             if (
                 self.config["evaluation"]["drop_duplicates"]
                 and hasattr(eval_loader.dataset, "df")
-                and (
-                    "audio_path" if self.x_modality == "audio" else "image_path"
-                ) in eval_loader.dataset.df.columns
+                and "image_path" in eval_loader.dataset.df.columns
             ):
                 unique_val_indices = eval_loader.dataset.df.drop_duplicates(
-                    subset="audio_path" if self.x_modality == "audio" else "image_path"
+                    subset="image_path"
                 ).index
                 image_features_val = image_features_val[unique_val_indices]
                 text_features_val = text_features_val[unique_val_indices]
@@ -2993,15 +2465,7 @@ class AlignmentTrainer(Trainer):
                 text_feats = text_feats.float().to(self.device)
 
                 if token_level_retrieval:
-                    # Audio: ignore zero-padded tail tokens, exactly as training did.
-                    # Image runs have eval_x_mask=None -> mask=None -> unchanged.
-                    if eval_x_mask is not None:
-                        image_feats = alignment_image(
-                            image_feats,
-                            mask=eval_x_mask[i : i + self.eval_batch_size].to(self.device),
-                        )
-                    else:
-                        image_feats = alignment_image(image_feats)
+                    image_feats = alignment_image(image_feats)
                     if eval_text_mask is not None:
                         batch_mask = eval_text_mask[
                             i : i + self.eval_batch_size
@@ -3020,15 +2484,11 @@ class AlignmentTrainer(Trainer):
             aligned_text_feats = torch.cat(aligned_text_feats).cpu()
 
             df = e_dataset.df if hasattr(e_dataset, "df") else None
-            # The "item" column the gallery is grouped/deduped by. Audio datasets
-            # carry audio_path (ClothoDataset explodes 5 captions per clip into 5
-            # rows sharing one path), image datasets carry image_path.
-            item_col = "audio_path" if self.x_modality == "audio" else "image_path"
             recalls_i2t = retrieval_metrics_df(
                 image_embeds=aligned_image_feats,
                 text_embeds=aligned_text_feats,
                 df=df,
-                image_column=item_col,
+                image_column="image_path",
                 k_values=[1, 5, 10],
                 batch_size=self.eval_batch_size,
             )
@@ -3040,7 +2500,7 @@ class AlignmentTrainer(Trainer):
                 text_embeds=aligned_text_feats,
                 image_embeds=aligned_image_feats,
                 df=df,
-                image_column=item_col,
+                image_column="image_path",
                 k_values=[1, 5, 10],
                 batch_size=self.eval_batch_size,
             )

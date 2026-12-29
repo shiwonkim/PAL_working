@@ -400,7 +400,7 @@ def main():
             f"({res['hits']}/{res['total']} phrases, {res['images']} images)"
         )
         tidy_rows += run_io.rows_from_scores(
-            run_id, seed, "grounding", res, dataset="flickr30k"
+            run_id, seed, "grounding", res, method=args.method, dataset="flickr30k"
         )
     else:  # JSONL grounding sets: refcoco / referit / vg
         d = JSONL_DATASET_DEFAULTS[args.dataset]
@@ -434,7 +434,7 @@ def main():
                 rows_out.append((variant, split, res))
         for variant, split, res in rows_out:
             tidy_rows += run_io.rows_from_scores(
-                run_id, seed, "grounding", res, dataset=f"{variant}_{split}"
+                run_id, seed, "grounding", res, method=args.method, dataset=f"{variant}_{split}"
             )
 
     run_io.write_eval_csv(out_csv, tidy_rows)

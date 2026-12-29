@@ -23,7 +23,7 @@ from pathlib import Path
 import yaml
 from loguru import logger
 
-EVAL_CSV_COLUMNS = ["run_id", "seed", "task", "dataset", "direction", "metric", "value"]
+EVAL_CSV_COLUMNS = ["run_id", "method", "seed", "task", "dataset", "direction", "metric", "value"]
 
 
 def derive_run_id(config_path, seed) -> str:
@@ -84,13 +84,17 @@ def _is_scalar(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
-def rows_from_scores(run_id, seed, task, score_dict, *, direction="", dataset=None):
+def rows_from_scores(run_id, seed, task, score_dict, *, method="", direction="",
+                     dataset=None):
     """Flatten a ``{"<dataset>/<metric>": value}`` (or ``{"<metric>": value}``) score
     dict into tidy-long rows, keeping only scalar values.
 
     - ``"stl10/top1_acc_micro": 0.94`` -> dataset=stl10, metric=top1_acc_micro
     - with ``dataset=`` given, keys are treated as bare metric names.
-    Non-scalar entries (confusion matrices, per-class lists, wandb Images) are skipped.
+    ``method`` identifies the alignment/decode method (e.g. PALAlignmentLayer,
+    anchor_codebook); it is the run's single method for retrieval/zero-shot and the
+    per-method value for segmentation. Non-scalar entries (confusion matrices,
+    per-class lists, wandb Images) are skipped.
     """
     rows = []
     for key, value in score_dict.items():
@@ -101,20 +105,29 @@ def rows_from_scores(run_id, seed, task, score_dict, *, direction="", dataset=No
         else:
             ds, metric = (dataset if dataset is not None else ""), key
         rows.append({
-            "run_id": run_id, "seed": seed, "task": task,
+            "run_id": run_id, "method": method, "seed": seed, "task": task,
             "dataset": ds, "direction": direction,
             "metric": metric, "value": float(value),
         })
     return rows
 
 
-def write_eval_csv(path, rows):
-    """Write tidy-long rows to ``path`` (creates parent dirs). Overwrites."""
+def write_eval_csv(path, rows, append=False):
+    """Write tidy-long rows to ``path`` (creates parent dirs).
+
+    ``append=False`` (default) overwrites — the right mode when one invocation
+    produces all rows (retrieval / zero-shot / grounding). ``append=True`` appends
+    and writes the header only for a new file — used by the segmentation CLI, which
+    is invoked once per dataset and accumulates them into one segmentation.csv.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="") as f:
+    mode = "a" if append else "w"
+    write_header = not (append and path.exists())
+    with open(path, mode, newline="") as f:
         w = csv.DictWriter(f, fieldnames=EVAL_CSV_COLUMNS)
-        w.writeheader()
+        if write_header:
+            w.writeheader()
         for r in rows:
             w.writerow({c: r.get(c, "") for c in EVAL_CSV_COLUMNS})
     return path

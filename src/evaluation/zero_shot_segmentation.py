@@ -64,6 +64,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
@@ -82,6 +83,7 @@ from torchvision.models.feature_extraction import create_feature_extractor
 from tqdm import tqdm
 
 from src.utils.yaml_loader import Loader, merge_dicts
+from src.utils import run_io
 from src.datasets.data_utils import _ensure_rgb_image
 from src.evaluation.zero_shot_metadata import DATASETS_TO_TEMPLATES
 from src.evaluation.zero_shot_classifier import build_zero_shot_classifier
@@ -1051,6 +1053,14 @@ def main():
 
     cfg = load_config(args.config)
 
+    # Output contract: results/<run_id>/eval/segmentation.csv (run_id from config +
+    # the checkpoint's seed); segmentation.log file sink.
+    _m = re.search(r"_seed(\d+)", str(args.checkpoint or ""))
+    seed = int(_m.group(1)) if _m else cfg.get("random_state", 42)
+    save_path = cfg["paths"]["save_path"]
+    run_id = run_io.derive_run_id(args.config, seed)
+    run_io.add_file_logger(save_path, run_id, "segmentation")
+
     # Encoders
     vision_model, image_transform, img_size = build_vision_encoder(cfg, device)
     language_model, tokenizer = build_language_encoder(cfg, device)
@@ -1110,13 +1120,29 @@ def main():
 
     print_results_table(results, dataset_spec)
 
-    csv_path = args.output_csv
-    if csv_path is None:
-        ckpt_dir = (
-            Path(args.checkpoint).parent if args.checkpoint else Path("results")
+    # Canonical output contract: tidy-long results/<run_id>/eval/segmentation.csv.
+    # Appended (one seg invocation = one dataset), method+strategy per row; the
+    # strategy (raw/ensemble) goes in the `direction` column.
+    tidy_rows = []
+    for r in results:
+        tidy_rows += run_io.rows_from_scores(
+            run_id, seed, "segmentation",
+            {"miou_fg": r["miou_fg"], "miou_all": r["miou_all"]},
+            method=r["method"], direction=r.get("strategy", ""),
+            dataset=dataset_spec.name,
         )
-        csv_path = str(ckpt_dir / f"{dataset_spec.name}_seg_iou.csv")
-    save_per_class_csv(results, dataset_spec, csv_path)
+    seg_csv = run_io.eval_dir(save_path, run_id) / "segmentation.csv"
+    run_io.write_eval_csv(seg_csv, tidy_rows, append=True)
+    logger.info(f"[output] appended {len(tidy_rows)} rows -> {seg_csv}")
+
+    # Per-class IoU detail (seg's per-class record) under the same run dir; the
+    # confusion-matrix's recoverable per-class information. --output-csv overrides.
+    pc_path = args.output_csv or str(
+        run_io.eval_dir(save_path, run_id)
+        / f"segmentation_per_class_{dataset_spec.name}.csv"
+    )
+    save_per_class_csv(results, dataset_spec, pc_path)
+    logger.info(f"[output] wrote {pc_path}")
 
 
 if __name__ == "__main__":

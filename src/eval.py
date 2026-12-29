@@ -184,6 +184,9 @@ def main():
     seed = int(_m.group(1)) if _m else cfg.get("random_state", 42)
     save_path = cfg["paths"]["save_path"]
     run_id = run_io.derive_run_id(args.config_path, seed)
+    method = cfg["training"].get("alignment_layer_name") or (
+        "CSA" if cfg["training"].get("cca") else ""
+    )
     run_io.add_file_logger(save_path, run_id, "eval")
     run_io.snapshot_config(save_path, run_id, cfg)
     _eval_dir = run_io.eval_dir(save_path, run_id)
@@ -355,7 +358,7 @@ def main():
                 alignment_layer_combination_str=layer_comb_str,
                 additional_result_dict={},
             )
-            rows = run_io.rows_from_scores(run_id, seed, "zero_shot", zs_result or {})
+            rows = run_io.rows_from_scores(run_id, seed, "zero_shot", zs_result or {}, method=method)
             run_io.write_eval_csv(_eval_dir / "zero_shot.csv", rows)
             for ds, cm in trainer.eval_confusions.items():
                 run_io.write_confusion(_eval_dir / "confusion" / f"{ds}.csv", cm)
@@ -373,7 +376,7 @@ def main():
                 alignment_layer_combination_str=layer_comb_str,
                 additional_result_dict={},
             )
-            rows = run_io.rows_from_scores(run_id, seed, "retrieval", rt_result or {})
+            rows = run_io.rows_from_scores(run_id, seed, "retrieval", rt_result or {}, method=method)
             run_io.write_eval_csv(_eval_dir / "retrieval.csv", rows)
             logger.info(f"[output] wrote eval/retrieval.csv ({len(rows)} rows)")
 

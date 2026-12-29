@@ -43,6 +43,72 @@ from src.datasets.data_utils import (  # noqa: E402
 from src.training.trainers.alignment_trainer import AlignmentTrainer  # noqa: E402
 from src.utils.checkpoint import load_alignment_layer  # noqa: E402
 from src.utils import run_io  # noqa: E402
+from src.datasets.audio_text_dataset import (  # noqa: E402
+    AudioTextDataset,
+    ClothoDataset,
+    WavCapsDataset,
+)
+from src.train import load_audio_dataset  # noqa: E402
+
+# Audio retrieval eval sets. Clotho v2.1 (Zenodo 4783391) ships three splits; the
+# evaluation split (1,045 clips x 5 captions = 5,225 rows) is the one the
+# audio-text retrieval literature reports. Keyed by the --rt name.
+AUDIO_RT_SPLITS = {
+    "clotho_eval": "evaluation",
+    "clotho_val": "validation",
+    "clotho_dev": "development",
+}
+
+# WavCaps held-out split as an IN-DOMAIN retrieval set, the audio analogue of the
+# paper's COCO Karpathy test (§V-A: "Flickr30k and the COCO Karpathy test split
+# (in-domain held-out)"). Clotho is the out-of-domain/zero-shot side. Identical
+# split recipe to training (seeded holdout fixed on the post-blacklist list), so
+# these 2,500 clips were never trained on. Note 1 caption/clip here vs 5 for
+# Clotho, which makes T2A's gallery dedup a no-op on this set.
+AUDIO_RT_WAVCAPS = {"wavcaps_val": "val"}
+
+
+def build_audio_retrieval_datasets(names, cfg, data_path):
+    """(name, ClothoDataset) pairs for the audio path; mirrors the image branch.
+
+    ``.name`` is set so FeatureStore's cache key is the split, not the class name --
+    otherwise all three Clotho splits would collide on one ``ClothoDataset-eval-*``
+    cache. transform/tokenizer stay None: the feature pipeline installs the waveform
+    transform (audio pass) and the tokenizer + TXT_ONLY loading_type (text pass).
+    """
+    root = cfg["features"].get("audio", {}).get(
+        "clotho_root", str(Path(data_path) / "clotho")
+    )
+    acfg = cfg["features"].get("audio", {})
+    out = []
+    for name in names:
+        try:
+            if name in AUDIO_RT_WAVCAPS:
+                ds = WavCapsDataset(
+                    captions_json=acfg["captions_json"],
+                    audio_dir=acfg["audio_dir"],
+                    blacklists=acfg.get("blacklists", []),
+                    split=AUDIO_RT_WAVCAPS[name],
+                    val_size=acfg.get("val_size", 2500),
+                    seed=acfg.get("seed", 42),
+                    expect_n=acfg.get("expect_n"),
+                )
+            elif name in AUDIO_RT_SPLITS:
+                ds = ClothoDataset(root=root, split=AUDIO_RT_SPLITS[name])
+            else:
+                logger.error(
+                    f"  RT unknown audio dataset '{name}' (known: "
+                    f"{sorted(AUDIO_RT_SPLITS) + sorted(AUDIO_RT_WAVCAPS)})"
+                )
+                continue
+            ds.name = name
+            n_clip = ds.df["audio_path"].nunique()
+            logger.info(f"  RT loaded '{name}' rows={len(ds)} clips={n_clip} "
+                        f"(captions/clip={len(ds) / max(n_clip, 1):.2f})")
+            out.append((name, ds))
+        except Exception as e:
+            logger.error(f"  RT failed '{name}': {type(e).__name__}: {e}")
+    return out
 
 
 def main():
@@ -56,6 +122,13 @@ def main():
                    help="Image layer index (auto-detected from ckpt path if omitted)")
     p.add_argument("--txt_layer", type=int, default=None,
                    help="Text layer index (auto-detected from ckpt path if omitted)")
+    p.add_argument("--txt_ckpt", default=None,
+                   help="Optional: load alignment_text from a DIFFERENT checkpoint than "
+                        "--ckpt (image layer still from --ckpt). Used to measure "
+                        "image<->text forgetting: --ckpt bl_raw --txt_ckpt 3.3c swaps in "
+                        "the cov-trained text anchors (A_T) over bl_raw's image anchors "
+                        "(A_I0); omit for the baseline (A_I0,A_T0). Both text layers are "
+                        "Qwen layer 23, so --txt_layer is unchanged.")
     p.add_argument("--token_level_zs", type=str, default=None,
                    choices=["true", "false"],
                    help="Override token_level_zero_shot (default: use config)")
@@ -144,49 +217,61 @@ def main():
     # Minimal train/val loaders needed by the AlignmentTrainer constructor —
     # we never actually train, but the base class reads these. Use the same
     # COCO paths the trained run used (keeps features cache path consistent).
+    _is_audio = cfg["features"].get("x_modality") == "audio"
     _sel = cfg["features"].get("selection_path")
     _ds_kwargs = {"selection_path": _sel} if _sel else {}
-    train_ds, val_ds = get_datasets(
-        dataset=cfg["features"]["dataset"],
-        transform=pre_transform,
-        root_dir=data_path,
-        **_ds_kwargs,
-    )
-    if cfg["features"]["dataset"] not in (
-        "coco", "coco2017", "flickr30", "pathcap"
-    ):
-        train_ds = ImageTextDataset(
-            dataset=train_ds,
-            label_templates=cfg["features"]["label_templates"],
-            template_key=cfg["features"]["template_key"],
-            precompute_captions=cfg["features"]["precompute_captions"],
+    if _is_audio:
+        # Audio: these loaders are never used for eval, but AlignmentTrainer's base
+        # class reads len() on them at construction. Reuse the TRAINING builder so
+        # the WavCaps split (and its expect_n assert) is identical to the run that
+        # produced the checkpoint, instead of loading an unrelated image dataset.
+        train_loader, val_loader = load_audio_dataset(
+            config=cfg,
+            batch_size=cfg["features"]["batch_size"],
+            num_workers=cfg["features"]["num_workers"],
         )
-        val_ds = ImageTextDataset(
-            dataset=val_ds,
-            label_templates=cfg["features"]["label_templates"],
-            template_key=cfg["features"]["template_key"],
-            precompute_captions=cfg["features"]["precompute_captions"],
+    else:
+        train_ds, val_ds = get_datasets(
+            dataset=cfg["features"]["dataset"],
+            transform=pre_transform,
+            root_dir=data_path,
+            **_ds_kwargs,
         )
-        train_ds.name = cfg["features"]["dataset"]
-        val_ds.name = cfg["features"]["dataset"]
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=cfg["features"]["batch_size"],
-        num_workers=cfg["features"]["num_workers"],
-        shuffle=False,
-        drop_last=False,
-        pin_memory=True,
-        collate_fn=ImageTextDataset.collate_fn,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=cfg["features"]["batch_size"],
-        num_workers=cfg["features"]["num_workers"],
-        shuffle=False,
-        drop_last=False,
-        pin_memory=True,
-        collate_fn=ImageTextDataset.collate_fn,
-    )
+        if cfg["features"]["dataset"] not in (
+            "coco", "coco2017", "flickr30", "pathcap"
+        ):
+            train_ds = ImageTextDataset(
+                dataset=train_ds,
+                label_templates=cfg["features"]["label_templates"],
+                template_key=cfg["features"]["template_key"],
+                precompute_captions=cfg["features"]["precompute_captions"],
+            )
+            val_ds = ImageTextDataset(
+                dataset=val_ds,
+                label_templates=cfg["features"]["label_templates"],
+                template_key=cfg["features"]["template_key"],
+                precompute_captions=cfg["features"]["precompute_captions"],
+            )
+            train_ds.name = cfg["features"]["dataset"]
+            val_ds.name = cfg["features"]["dataset"]
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=cfg["features"]["batch_size"],
+            num_workers=cfg["features"]["num_workers"],
+            shuffle=False,
+            drop_last=False,
+            pin_memory=True,
+            collate_fn=ImageTextDataset.collate_fn,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=cfg["features"]["batch_size"],
+            num_workers=cfg["features"]["num_workers"],
+            shuffle=False,
+            drop_last=False,
+            pin_memory=True,
+            collate_fn=ImageTextDataset.collate_fn,
+        )
 
     # Build eval dataset list
     eval_zs = []
@@ -200,20 +285,24 @@ def main():
         except Exception as e:
             logger.error(f"  ZS failed '{name}': {type(e).__name__}: {e}")
 
-    eval_rt = []
-    for name in rt_list:
-        try:
-            # In-domain retrieval on the training dataset uses its (val) selection
-            # so the retrieval set matches the filtered train distribution.
-            _rt_kwargs = _ds_kwargs if name == cfg["features"]["dataset"] else {}
-            _, ds = get_datasets(
-                dataset=name, transform=get_default_transforms(), root_dir=data_path,
-                **_rt_kwargs,
-            )
-            eval_rt.append((name, ds))
-            logger.info(f"  RT loaded '{name}' size={len(ds)}")
-        except Exception as e:
-            logger.error(f"  RT failed '{name}': {type(e).__name__}: {e}")
+    if _is_audio:
+        eval_rt = build_audio_retrieval_datasets(rt_list, cfg, data_path)
+    else:
+        eval_rt = []
+        for name in rt_list:
+            try:
+                # In-domain retrieval on the training dataset uses its (val)
+                # selection so the retrieval set matches the filtered train
+                # distribution.
+                _rt_kwargs = _ds_kwargs if name == cfg["features"]["dataset"] else {}
+                _, ds = get_datasets(
+                    dataset=name, transform=get_default_transforms(),
+                    root_dir=data_path, **_rt_kwargs,
+                )
+                eval_rt.append((name, ds))
+                logger.info(f"  RT loaded '{name}' size={len(ds)}")
+            except Exception as e:
+                logger.error(f"  RT failed '{name}': {type(e).__name__}: {e}")
 
     trainer = AlignmentTrainer(
         config=cfg,
@@ -233,6 +322,20 @@ def main():
     alignment_text = load_alignment_layer(
         ckpt["alignment_text"], "text", trainer.device
     )
+
+    # Optional: override the text anchor layer from a separate checkpoint (image
+    # stays from --ckpt). This is the image<->text "forgetting" probe -- same
+    # retrieval, just A_T0 (bl_raw) swapped for A_T (e.g. 3.3c cov-trained). The
+    # two must share the text layer index/shape (both Qwen-23, 512x896).
+    if args.txt_ckpt:
+        txt_ckpt = torch.load(args.txt_ckpt, weights_only=False, map_location="cpu")
+        alignment_text = load_alignment_layer(
+            txt_ckpt["alignment_text"], "text", trainer.device
+        )
+        logger.info(
+            f"  text anchors OVERRIDDEN from --txt_ckpt={args.txt_ckpt} "
+            f"(epoch={txt_ckpt.get('epoch')}); image anchors from --ckpt"
+        )
 
     layer_img = args.img_layer
     layer_txt = args.txt_layer

@@ -58,6 +58,7 @@ class PALAlignmentLayer(BaseAlignmentLayer):
         fix_anchors: bool = False,
         topk: int | None = None,
         sim_exponent: float = 1.0,
+        anchor_similarity: str = "cosine",
     ):
         super().__init__(input_dim=input_dim)
 
@@ -76,6 +77,11 @@ class PALAlignmentLayer(BaseAlignmentLayer):
         self.fix_anchors = fix_anchors
         self.topk = topk
         self.sim_exponent = sim_exponent
+        # "cosine" (default): profile_k = cos(z, a_k) — anchors L2-normalized.
+        # "ip" (WIP, PARAM): profile_k = <z, a_k> — NO per-vector normalization,
+        # so anchor magnitude |a_k| carries signal (the WIP advantage). The RR
+        # vector is still normalized by _postprocess, so tau is unchanged.
+        self.anchor_similarity = anchor_similarity
 
         self.anchors = nn.Parameter(torch.empty(num_anchors, input_dim))
         if init_method in ("random", "normal"):
@@ -91,19 +97,50 @@ class PALAlignmentLayer(BaseAlignmentLayer):
             BottleneckProjector(input_dim, projector_dim) if projector_dim > 0 else None
         )
 
-    def set_anchors_from_data(self, vecs: torch.Tensor) -> None:
+    def set_feature_transform(
+        self, mean: torch.Tensor, whiten: torch.Tensor | None = None
+    ) -> None:
+        """Install a fixed input-feature transform applied before the profile.
+
+        ``z -> (z - mean) @ whiten.T`` — ``center`` (whiten=None) removes the
+        dominant anisotropy hub of LLM embeddings; ``whiten`` additionally
+        decorrelates (``mean`` ``(D,)``, ``whiten`` ``(D, D)``; fit on the train
+        text-token distribution). Used by the asymmetric fixed-anchor study so a
+        FROZEN, anisotropic text codebook is conditioned to resemble the geometry
+        learnable anchors reach during training. The anchors must be installed in
+        the SAME transformed space (the trainer transforms the sampled anchor
+        vectors before ``set_anchors_from_data``). Stored as buffers so the
+        transform travels with the checkpoint and auto-applies at eval.
+        """
+        d, dev = self.anchors.dtype, self.anchors.device
+        self.register_buffer("feat_mean", mean.to(dtype=d, device=dev))
+        if whiten is not None:
+            self.register_buffer("feat_whiten", whiten.to(dtype=d, device=dev))
+
+    def _apply_feature_transform(self, z: torch.Tensor) -> torch.Tensor:
+        """No-op unless ``set_feature_transform`` installed a center/whiten."""
+        mean = getattr(self, "feat_mean", None)
+        if mean is not None:
+            z = z - mean
+        whiten = getattr(self, "feat_whiten", None)
+        if whiten is not None:
+            z = z @ whiten.t()
+        return z
+
+    def set_anchors_from_data(self, vecs: torch.Tensor, normalize: bool = True) -> None:
         """Install fixed, data-derived anchors (ASIF-style) and freeze them.
 
         ``vecs`` are ``(num_anchors, input_dim)`` pooled embeddings sampled from
-        ground-truth pairs; they are L2-normalized and copied into ``anchors``,
-        which is then frozen. Used by the fixed-anchor (Flavor A) baseline so
-        that image-anchor-k and text-anchor-k are a real (image, caption) pair,
-        exactly as in ASIF — instead of the correspondence being learned.
+        ground-truth pairs; they are L2-normalized (unless ``normalize=False``)
+        and copied into ``anchors``, which is then frozen. ``normalize=False``
+        keeps the installed magnitude — needed for WIP (``anchor_similarity="ip"``)
+        where ``|a_k|`` carries signal; cosine normalizes anyway so the default is
+        True.
         """
         with torch.no_grad():
-            v = F.normalize(
-                vecs.to(dtype=self.anchors.dtype, device=self.anchors.device), dim=-1
-            )
+            v = vecs.to(dtype=self.anchors.dtype, device=self.anchors.device)
+            if normalize:
+                v = F.normalize(v, dim=-1)
             if v.shape != self.anchors.shape:
                 raise ValueError(
                     f"anchor shape {tuple(v.shape)} != {tuple(self.anchors.shape)}"
@@ -131,21 +168,34 @@ class PALAlignmentLayer(BaseAlignmentLayer):
         z: torch.Tensor,
         mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Fixed input-feature transform (center/whiten), no-op unless installed.
+        z = self._apply_feature_transform(z)
+
         # CLS-fallback path for 2D input (used at eval time when only CLS is
         # available, or for backwards compat with CLS-only configs).
         if z.dim() == 2:
-            z_norm = F.normalize(z, dim=-1)
-            a_norm = F.normalize(self.anchors, dim=-1)
-            profile = z_norm @ a_norm.T  # (B, K)
+            if getattr(self, "anchor_similarity", "cosine") == "ip":
+                # WIP: inner product, no per-vector normalization (|z|,|a_k| kept).
+                profile = z @ self.anchors.T  # (B, K)
+            else:
+                z_norm = F.normalize(z, dim=-1)
+                a_norm = F.normalize(self.anchors, dim=-1)
+                profile = z_norm @ a_norm.T  # (B, K) cosine
             return self._postprocess(profile)
 
         # Token-level path: z is (B, T, D)
         if self.projector is not None:
             z = self.projector(z)
 
-        z_norm = F.normalize(z, dim=-1)              # (B, T, D)
-        a_norm = F.normalize(self.anchors, dim=-1)   # (K, D)
-        sim = z_norm @ a_norm.T                       # (B, T, K)
+        if getattr(self, "anchor_similarity", "cosine") == "ip":
+            # WIP: inner product, no per-vector normalization (|z_t|,|a_k| kept).
+            # Feeds the CAP token-softmax at the same pool_temperature as cosine;
+            # IP is unbounded so attention is sharper — kept for a faithful swap.
+            sim = z @ self.anchors.T                  # (B, T, K)
+        else:
+            z_norm = F.normalize(z, dim=-1)           # (B, T, D)
+            a_norm = F.normalize(self.anchors, dim=-1)  # (K, D)
+            sim = z_norm @ a_norm.T                    # (B, T, K)
 
         if getattr(self, "pool_method", "cap") == "mean":
             if mask is not None:

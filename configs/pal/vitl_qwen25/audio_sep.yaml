@@ -1,0 +1,74 @@
+defaults: !include ../../default.yaml
+
+# Stage 1 — aud_sep (spec §3.1, baseline; the aud_sep server runs this). Same as
+# aud_txtfix EXCEPT the text anchors are random-init + trainable (NO init_text_anchors_from),
+# i.e. audio and text get their OWN separate anchor sets. This is the baseline the
+# shared-anchor aud_txtfix (3.2) is compared against (and the input to the 3.1b text
+# bridge). Audio still occupies the image side; text is Qwen layer 23.
+overrides:
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"   # unused (audio side)
+
+    features:
+        dataset: "wavcaps"
+        batch_size: 64
+        num_workers: 0
+        layer_img: 12                 # BEATs last layer (final block); pinned directly (no decision run)
+        layer_txt: 23                 # text pinned to Qwen-23 for both conditions (spec §1)
+        pool_txt: "last"
+        x_modality: "audio"
+        aud_model_name: "BEATs_iter3"
+        aud_ckpt: "models_ckpt/beats/BEATs_iter3.pt"
+        clip_seconds: 10.0
+        pool_aud: "none"
+        audio:
+            captions_json: "data/wavcaps/json_files/AudioSet_SL/as_final.json"
+            audio_dir: "data/wavcaps/AudioSet_SL_flac"
+            blacklists:
+                - "data/wavcaps/json_files/blacklist/blacklist_exclude_test_ac.json"
+                - "data/wavcaps/json_files/blacklist/blacklist_exclude_ub8k_esc50_vggsound.json"
+            val_size: 2500
+            seed: 42
+            expect_n: 92586
+
+    layer_selection:
+        best_only: true
+        last_only: false
+        seed: 42
+
+    training:
+        token_level: true
+        # Early stopping tuned for audio (see audio_txtfix.yaml): min_delta=1e-3 is the
+        # real fix vs the default 0 (noise-level drops kept resetting patience). patience
+        # 100 = safe margin over the 50-epoch cosine cycle; tighten (~60) for later seeds.
+        early_stopping: true
+        early_stopping_patience: 100
+        early_stopping_min_delta: 0.001
+        # NO init_text_anchors_from -> text anchors random-init + trained (= separate
+        # anchors, the aud_sep baseline).
+
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+            pool_temperature: 0.03
+            projector_dim: 0
+
+        batch_size: 4096
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
+    evaluation:
+        token_level_zero_shot: true
+        zero_shot_datasets: []
+        retrieval_datasets: []

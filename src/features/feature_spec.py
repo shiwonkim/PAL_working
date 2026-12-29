@@ -20,20 +20,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-_POOL_KEY = {"image": "pool_img", "text": "pool_txt"}
-_LAYER_KEY = {"image": "layer_img", "text": "layer_txt"}
+_POOL_KEY = {"image": "pool_img", "text": "pool_txt", "audio": "pool_aud"}
+_LAYER_KEY = {"image": "layer_img", "text": "layer_txt", "audio": "layer_aud"}
 
 
 @dataclass(frozen=True)
 class FeatureSpec:
     """How features for one modality should be produced/consumed at one stage."""
 
-    modality: str                 # "image" | "text"
+    modality: str                 # "image" | "text" | "audio"
     token_level: bool             # token sequence (B,T,D) vs pooled (B,D)
     pool: Optional[str]           # "none" when token_level, else the config pool
     layer_index: Optional[int]    # encoder layer to slice (token mode)
     img_size: Optional[int]       # image-only resolution (drives the cache tag)
     needs_mask: bool              # token_level and modality == "text"
+    clip_seconds: Optional[float] = None  # audio-only clip length (drives the cache tag)
 
     def cache_suffix(
         self, split: str, *, subsample_n: Optional[int] = None, zs: bool = False
@@ -54,9 +55,10 @@ class FeatureSpec:
         """
         body = f"none_layer-{self.layer_index}" if self.pool == "none" else self.pool
         res = f"-r{int(self.img_size)}" if self.img_size is not None else ""
+        clip = f"-c{self.clip_seconds:g}" if self.clip_seconds is not None else ""
         n = f"-n{subsample_n}" if subsample_n is not None else ""
         z = "-zs" if zs else ""
-        return f"{split}-{body}{res}{n}{z}"
+        return f"{split}-{body}{res}{clip}{n}{z}"
 
     @classmethod
     def _build(
@@ -76,6 +78,7 @@ class FeatureSpec:
             layer_index=layer_index,
             img_size=feats.get("img_size") if modality == "image" else None,
             needs_mask=token_level and modality == "text",
+            clip_seconds=feats.get("clip_seconds") if modality == "audio" else None,
         )
 
     @classmethod

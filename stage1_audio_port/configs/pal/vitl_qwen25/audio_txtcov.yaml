@@ -1,0 +1,85 @@
+defaults: !include ../../default.yaml
+
+# Stage 1 — aud_txtcov (spec §3.3c). Start from bl_raw's text anchors A_T0 but TRAIN
+# them under a covariance keep-penalty: L = InfoNCE + λ·L_keep/δ², where
+# L_keep = mean_k (â_k-â_k0)ᵀ Σ_T (â_k-â_k0) (= mean squared change in COCO-token↔anchor
+# cosine), δ = ratio·σ, λ=1. "No prior data at train time": only the saved Σ_T/μ̂ stat
+# is used (precomputed by src/stage1/compute_cov_stats.py). Audio = image side.
+# Run only if 3.2's audio retrieval is well below 3.1 (spec §5/§6).
+overrides:
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"   # unused (audio side)
+
+    features:
+        dataset: "wavcaps"
+        batch_size: 64
+        num_workers: 0
+        layer_img: 12                 # BEATs last layer (audio), same pin as 3.1/3.2
+        layer_txt: 23
+        pool_txt: "last"
+        x_modality: "audio"
+        aud_model_name: "BEATs_iter3"
+        aud_ckpt: "models_ckpt/beats/BEATs_iter3.pt"
+        clip_seconds: 10.0
+        pool_aud: "none"
+        audio:
+            captions_json: "data/wavcaps/json_files/AudioSet_SL/as_final.json"
+            audio_dir: "data/wavcaps/AudioSet_SL_flac"
+            blacklists:
+                - "data/wavcaps/json_files/blacklist/blacklist_exclude_test_ac.json"
+                - "data/wavcaps/json_files/blacklist/blacklist_exclude_ub8k_esc50_vggsound.json"
+            val_size: 2500
+            seed: 42
+            expect_n: 92586
+
+    layer_selection:
+        best_only: true
+        last_only: false
+        seed: 42
+
+    training:
+        token_level: true
+        early_stopping: true
+        early_stopping_patience: 100
+        early_stopping_min_delta: 0.001
+
+        # 3.3c: init text anchors from A_T0 but DO NOT freeze; penalize drift in the
+        # Σ_T (cosine-change) metric. ratio sets δ=ratio·σ, picked from the perturbation
+        # sweep table (src/stage1/perturb_sweep.py).
+        init_text_anchors_from: "results/alignment-Qwen_Qwen2.5_0.5B-vit_large_patch14_dinov2.lvd142m-qwen25_token_k512_seed42/(23, 23)_nan_seed42/checkpoints/checkpoint-epoch321.pth"
+        freeze_text_anchors: false
+        text_anchor_reg: "cov"
+        cov_stats_path: "results/features/stage1_cov_stats_Qwen_L23.pt"
+        # Chosen from the perturbation sweep (ratio 0.2 ≈ free on retrieval). δ = 0.2·σ
+        # = 0.0040. λ=1; the penalty is soft so monitor actual_ratio=√L_keep/σ (target
+        # ≤0.3 at end) — if the 200-step gate trips (L_keep/δ²>6), raise λ (keep δ).
+        text_anchor_reg_ratio: 0.2
+        text_anchor_reg_lambda: 1
+
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+            pool_temperature: 0.03
+            projector_dim: 0
+
+        # 3072, not 4096: 496 audio tokens -> ~2x activation vs image runs; 4096 OOMs
+        # on A40/RTX8000 (matches aud_txtfix). Keep in sync with audio_txtfix.yaml.
+        batch_size: 3072
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
+    evaluation:
+        token_level_zero_shot: true
+        zero_shot_datasets: []
+        retrieval_datasets: []

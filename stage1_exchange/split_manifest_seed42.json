@@ -1,0 +1,40 @@
+{
+  "recipe": {
+    "captions_json": "json_files/AudioSet_SL/as_final.json",
+    "blacklists": [
+      "blacklist_exclude_test_ac.json",
+      "blacklist_exclude_ub8k_esc50_vggsound.json"
+    ],
+    "order": "blacklist -> assert(92586) -> randperm(seed=42) -> val=perm[:2500] -> then drop zero-duration/missing",
+    "seed": 42,
+    "val_size": 2500
+  },
+  "counts": {
+    "as_final_total": 108317,
+    "dropped_blacklist": 15731,
+    "post_blacklist": 92586,
+    "val_ids": 2500,
+    "train_ids": 90086,
+    "zero_duration_dropped_train": 5,
+    "zero_duration_dropped_val": 0,
+    "val_after_zero_duration_drop": 2500,
+    "train_after_zero_duration_drop": 90081
+  },
+  "sha256_order_sensitive": {
+    "post_blacklist_ids": "6e92d6c43cd8a51d4ddb6e5e0e62dae771f6422c9fb80bf9c4c431fd46f82097",
+    "val_ids": "849a7bd58dd4f25a13f88f20d91030bd3d843e70df3102801043a3be9dcd68b3",
+    "train_ids": "3be9ccee6ec7cd203a0748ccad6ff0bbbcca83878aec0c2e81fa2e754345c5cf"
+  },
+  "sha256_order_insensitive": {
+    "val_ids_sorted": "57349749d0bfd75a21513f8f7a6b0bcecbb0f2c00139ec1a2fbd64d8ec2102ce",
+    "train_ids_sorted": "b4b1c0a42385dc8fe63777a582630f5b1efe898b55c2fe1cb98701a6290ed310"
+  },
+  "val_ids_head": [
+    "YpKxkspcqxlU.wav",
+    "YZvAdd4Jb1xA.wav",
+    "YWOFwd-GTeSk.wav",
+    "YStCVu_aXZXY.wav",
+    "YLfIOfnjRKOU.wav"
+  ],
+  "note": "counts\ub294 \uc624\ub514\uc624 \ucd94\ucd9c \uc804 \uc0c1\ud0dc\uc5d0\uc11c \uacc4\uc0b0\ub428 \u2014 missing-audio \ub4dc\ub86d\uc740 \uc81c\uc678\ud55c \uc218\uce58\ub2e4. split id \ud655\uc815\uc740 \ud30c\uc77c \uc874\uc7ac\uc640 \ubb34\uad00\ud558\ubbc0\ub85c(\ud569\uc758 \u2460-A) \ucd94\ucd9c \ud6c4\uc5d0\ub3c4 \uc774 \uac12\ub4e4\uc740 \ubcc0\ud558\uc9c0 \uc54a\uc544\uc57c \ud55c\ub2e4."
+}

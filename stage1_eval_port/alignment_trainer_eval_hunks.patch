@@ -1,0 +1,148 @@
+--- /tmp/claude-1006/s/458714104509/scratchpad/trainer_with_eval.py	2026-12-22 09:16:18.958412610 +0900
++++ src/training/trainers/alignment_trainer.py	2026-12-22 09:02:00.814426443 +0900
+@@ -556,28 +556,54 @@
+         img_layer_idx: int,
+         txt_layer_idx: int,
+     ):
+-        """Load (or extract) token features + text mask for a retrieval eval set.
++        """Load (or extract) token features + masks for a retrieval eval set.
+ 
+         Pool/layer are passed explicitly to FeatureStore (token-level specs) with
+         a distinct ``eval-*`` suffix so it does not collide with training caches.
++
++        Returns ``(img_feats, txt_feats, txt_mask, x_mask)``. ``x_mask`` is the
++        non-text side's padding mask (True=valid): the audio padding mask when
++        ``x_modality == "audio"``, else None. It is also None for an audio eval set
++        with no padding at all -- Clotho clips are all >= clip_seconds so the
++        waveform transform only crops, and ``get_audio_features`` writes no sidecar.
++        A missing mask means "all tokens valid", NOT an error (agreed protocol).
+         """
++        is_audio = self.x_modality == "audio"
++        # The non-text side follows x_modality, so audio reads layer_aud / pool_aud
++        # and gets the -c{clip_seconds} cache tag (mirrors the training path in
++        # _load_token_features_for_layer).
+         img_spec = FeatureSpec.for_retrieval(
+-            self.config, "image", layer_index=img_layer_idx
++            self.config, self.x_modality, layer_index=img_layer_idx
+         )
+         txt_spec = FeatureSpec.for_retrieval(
+             self.config, "text", layer_index=txt_layer_idx
+         )
++        ds = eval_loader.dataset
++        ds_name = ds.name if hasattr(ds, "name") else type(ds).__name__
+         # Eval cache MUST stay aligned 1:1 with the eval text cache (same row
+         # count) because the retrieval per-batch loop slices both with a shared
+         # `i` index. Disable image dedup here.
+-        img_feats = self.get_image_features(
+-            loader=eval_loader,
+-            lvm_model_name=self.lvm_model_name,
+-            suffix=img_spec.cache_suffix("eval"),
+-            pool=img_spec.pool,
+-            layer_index=img_spec.layer_index,
+-            allow_image_dedup=False,
+-        )
++        x_mask = None
++        if is_audio:
++            img_feats = self.feature_store.get_audio_features(
++                loader=eval_loader,
++                aud_model_name=self.aud_model_name,
++                suffix=img_spec.cache_suffix("eval"),
++                pool=img_spec.pool,
++                layer_index=img_spec.layer_index,
++            )
++            x_mask = self.feature_store.load_audio_mask(
++                self.aud_model_name, ds_name, img_spec.cache_suffix("eval")
++            )
++        else:
++            img_feats = self.get_image_features(
++                loader=eval_loader,
++                lvm_model_name=self.lvm_model_name,
++                suffix=img_spec.cache_suffix("eval"),
++                pool=img_spec.pool,
++                layer_index=img_spec.layer_index,
++                allow_image_dedup=False,
++            )
+         txt_feats = self.get_text_features(
+             loader=eval_loader,
+             llm_model_name=self.llm_model_name,
+@@ -590,7 +616,7 @@
+             llm_model_name=self.llm_model_name,
+             suffix=txt_spec.cache_suffix("eval"),
+         )
+-        return img_feats, txt_feats, txt_mask
++        return img_feats, txt_feats, txt_mask, x_mask
+ 
+     def prepare_features(
+         self,
+@@ -2460,11 +2486,13 @@
+                 pin_memory=False,
+             )
+             eval_text_mask = None
++            eval_x_mask = None
+             if token_level_retrieval:
+                 (
+                     image_features_val,
+                     text_features_val,
+                     eval_text_mask,
++                    eval_x_mask,
+                 ) = self._load_eval_token_features(
+                     eval_loader=eval_loader,
+                     img_layer_idx=image_layer_idx,
+@@ -2488,10 +2516,12 @@
+             if (
+                 self.config["evaluation"]["drop_duplicates"]
+                 and hasattr(eval_loader.dataset, "df")
+-                and "image_path" in eval_loader.dataset.df.columns
++                and (
++                    "audio_path" if self.x_modality == "audio" else "image_path"
++                ) in eval_loader.dataset.df.columns
+             ):
+                 unique_val_indices = eval_loader.dataset.df.drop_duplicates(
+-                    subset="image_path"
++                    subset="audio_path" if self.x_modality == "audio" else "image_path"
+                 ).index
+                 image_features_val = image_features_val[unique_val_indices]
+                 text_features_val = text_features_val[unique_val_indices]
+@@ -2519,7 +2549,15 @@
+                 text_feats = text_feats.float().to(self.device)
+ 
+                 if token_level_retrieval:
+-                    image_feats = alignment_image(image_feats)
++                    # Audio: ignore zero-padded tail tokens, exactly as training did.
++                    # Image runs have eval_x_mask=None -> mask=None -> unchanged.
++                    if eval_x_mask is not None:
++                        image_feats = alignment_image(
++                            image_feats,
++                            mask=eval_x_mask[i : i + self.eval_batch_size].to(self.device),
++                        )
++                    else:
++                        image_feats = alignment_image(image_feats)
+                     if eval_text_mask is not None:
+                         batch_mask = eval_text_mask[
+                             i : i + self.eval_batch_size
+@@ -2538,11 +2576,15 @@
+             aligned_text_feats = torch.cat(aligned_text_feats).cpu()
+ 
+             df = e_dataset.df if hasattr(e_dataset, "df") else None
++            # The "item" column the gallery is grouped/deduped by. Audio datasets
++            # carry audio_path (ClothoDataset explodes 5 captions per clip into 5
++            # rows sharing one path), image datasets carry image_path.
++            item_col = "audio_path" if self.x_modality == "audio" else "image_path"
+             recalls_i2t = retrieval_metrics_df(
+                 image_embeds=aligned_image_feats,
+                 text_embeds=aligned_text_feats,
+                 df=df,
+-                image_column="image_path",
++                image_column=item_col,
+                 k_values=[1, 5, 10],
+                 batch_size=self.eval_batch_size,
+             )
+@@ -2554,7 +2596,7 @@
+                 text_embeds=aligned_text_feats,
+                 image_embeds=aligned_image_feats,
+                 df=df,
+-                image_column="image_path",
++                image_column=item_col,
+                 k_values=[1, 5, 10],
+                 batch_size=self.eval_batch_size,
+             )

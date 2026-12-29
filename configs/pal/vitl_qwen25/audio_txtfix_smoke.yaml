@@ -1,0 +1,69 @@
+defaults: !include ../../default.yaml
+
+# SMOKE ONLY — end-to-end plumbing test of the audio_txtfix path on 30 synthetic
+# flac clips. Not a real run (random audio, no blacklist, tiny). Validates:
+# config -> load_audio_dataset -> get_audio_features (BEATs + mask sidecar) ->
+# get_text_features (Qwen) -> trainer (bl_raw text-anchor freeze + audio routing)
+# -> 2 epochs -> checkpoint + A_T==A_T0 assert.
+overrides:
+    paths:
+        save_path: "scratch_eval/smoke_out"
+
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"
+
+    features:
+        dataset: "wavcaps"
+        batch_size: 8
+        num_workers: 0
+        layer_img: 9
+        layer_txt: 23
+        pool_txt: "last"
+        x_modality: "audio"
+        aud_model_name: "BEATs_iter3_smoke"
+        aud_ckpt: "models_ckpt/beats/BEATs_iter3.pt"
+        clip_seconds: 10.0
+        pool_aud: "none"
+        audio:
+            captions_json: "data/_smoke_wavcaps/as_final.json"
+            audio_dir: "data/_smoke_wavcaps/AudioSet_SL_flac"
+            blacklists: []
+            val_size: 6
+            # expect_n omitted -> no assert (smoke set is 30, not 92,586)
+
+    layer_selection:
+        best_only: true
+        last_only: false
+        seed: 42
+
+    training:
+        token_level: true
+        early_stopping: false
+        n_epochs: 2
+        init_text_anchors_from: "results/alignment-Qwen_Qwen2.5_0.5B-vit_large_patch14_dinov2.lvd142m-qwen25_token_k512_seed42/(23, 23)_nan_seed42/checkpoints/checkpoint-epoch321.pth"
+
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+            pool_temperature: 0.03
+            projector_dim: 0
+
+        batch_size: 16
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
+    evaluation:
+        token_level_zero_shot: true
+        zero_shot_datasets: []
+        retrieval_datasets: []

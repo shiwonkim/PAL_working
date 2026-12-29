@@ -137,7 +137,9 @@ def main():
                    help="Override evaluation.use_synonyms (per-class synonym ensembling)")
     args = p.parse_args()
 
-    # Auto-detect layer indices from checkpoint path, e.g. "(23, 24)_0.2903"
+    # Layer indices: prefer the legacy "(23, 24)" pattern in the ckpt path (old
+    # checkpoints), then fall back to the config below (canonical run-dir
+    # checkpoints no longer embed the layer pair in their path).
     if args.img_layer is None or args.txt_layer is None:
         m = re.search(r'\((\d+),\s*(\d+)\)', args.ckpt)
         if m:
@@ -146,16 +148,22 @@ def main():
             if args.txt_layer is None:
                 args.txt_layer = int(m.group(2))
             logger.info(f"Auto-detected layers from ckpt path: img={args.img_layer}, txt={args.txt_layer}")
-        else:
-            raise ValueError(
-                "Cannot auto-detect layer indices from checkpoint path. "
-                "Please specify --img_layer and --txt_layer explicitly."
-            )
 
     cfg_path = Path(args.config_path)
     with open(cfg_path) as f:
         cfg = yaml.load(f, Loader=Loader)
     cfg = merge_dicts(cfg.get("defaults", {}), cfg.get("overrides", {}))
+
+    # Config fallback for layer indices (source of truth for canonical runs).
+    if args.img_layer is None:
+        args.img_layer = cfg["features"].get("layer_img")
+    if args.txt_layer is None:
+        args.txt_layer = cfg["features"].get("layer_txt")
+    if args.img_layer is None or args.txt_layer is None:
+        raise ValueError(
+            "Layer indices unknown: pass --img_layer/--txt_layer, or set "
+            "features.layer_img / features.layer_txt in the config."
+        )
 
     zs_list = [x.strip() for x in args.zs.split(",") if x.strip()]
     rt_list = [x.strip() for x in args.rt.split(",") if x.strip()]

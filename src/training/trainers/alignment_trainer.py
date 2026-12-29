@@ -125,6 +125,10 @@ class AlignmentTrainer(Trainer):
         self.token_level = bool(self.config["training"].get("token_level", False))
 
         self.save_path = Path(config["paths"]["save_path"])
+        # Canonical run directory is results/<run_id>/ (run_id injected by
+        # train.py / eval.py). When absent, fall back to the legacy
+        # wandb.run.name + "(img, txt)_score_seed" layout.
+        self.run_id = config.get("run_id")
         self.llm_model_name = llm_model_name
         self.lvm_model_name = lvm_model_name
         # Stage 1: the "image side" of the alignment can be audio (BEATs). Opt-in via
@@ -151,7 +155,7 @@ class AlignmentTrainer(Trainer):
 
         # make sure that our experiment folder is there
         (self.save_path / self.exp_name).mkdir(parents=True, exist_ok=True)
-        (self.save_path / wandb.run.name).mkdir(parents=True, exist_ok=True)
+        (self.save_path / (self.run_id or wandb.run.name)).mkdir(parents=True, exist_ok=True)
 
     def __del__(self):
         # do garbage collection
@@ -1624,10 +1628,18 @@ class AlignmentTrainer(Trainer):
         # seed inside via save_dict["config"], but the path is what prevents
         # collisions). The "(img, txt)" layer pattern is preserved so eval.py's
         # layer auto-detect regex still matches.
+        if self.run_id:
+            # Canonical: results/<run_id>/checkpoints/checkpoint-epoch<N>.pth
+            # (run_id already encodes the seed; single layer pair per run).
+            ckpt_run_dir = self.save_path / self.run_id
+        else:
+            ckpt_run_dir = (
+                self.save_path
+                / wandb.run.name
+                / f"{layer_comb}_{layer_comb_score:.4f}_seed{self.config['random_state']}"
+            )
         save_checkpoint(
-            run_dir=self.save_path
-            / wandb.run.name
-            / f"{layer_comb}_{layer_comb_score:.4f}_seed{self.config['random_state']}",
+            run_dir=ckpt_run_dir,
             save_dict=save_dict,
             epoch=epoch,
         )
@@ -2878,10 +2890,8 @@ class AlignmentTrainer(Trainer):
         self.df_scores_zero_shot.loc[len(self.df_scores_zero_shot)] = pd.Series(
             result_dict
         )
-        self.df_scores_zero_shot.to_csv(
-            f"{self.save_path / wandb.run.name / self.add_exp_suffix_to_name('zero_shot_results')}.csv",
-            index=False,
-        )
+        # Canonical tidy-long CSV is written by src/eval.py from the returned
+        # result_dict (results/<run_id>/eval/zero_shot.csv); no wide dump here.
         return result_dict
 
     def evaluate_retrieval(
@@ -3087,8 +3097,6 @@ class AlignmentTrainer(Trainer):
         self.df_scores_retrieval.loc[len(self.df_scores_retrieval)] = pd.Series(
             result_dict
         )
-        self.df_scores_retrieval.to_csv(
-            f"{self.save_path / wandb.run.name / self.add_exp_suffix_to_name('retrieval_results')}.csv",
-            index=False,
-        )
+        # Canonical tidy-long CSV is written by src/eval.py from the returned
+        # result_dict (results/<run_id>/eval/retrieval.csv); no wide dump here.
         return result_dict

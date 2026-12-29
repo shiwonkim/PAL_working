@@ -9,6 +9,11 @@ import os
 # setdefault so an explicit PYTORCH_CUDA_ALLOC_CONF env override still wins.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+# wandb is an OPTIONAL mirror, not the result store (results live under
+# results/<run_id>/). Default to offline so training needs no wandb login;
+# an explicit WANDB_MODE (e.g. "online") still wins via setdefault.
+os.environ.setdefault("WANDB_MODE", "offline")
+
 import argparse
 from pathlib import Path
 from typing import List
@@ -20,6 +25,7 @@ from loguru import logger
 from torch.utils.data import DataLoader
 
 from src.datasets.image_text_dataset import ImageTextDataset
+from src.datasets.audio_text_dataset import AudioTextDataset, WavCapsDataset
 from src.utils.yaml_loader import Loader, merge_dicts
 from src.datasets.data_utils import get_datasets, get_default_transforms
 from src.training.trainers.alignment_trainer import AlignmentTrainer
@@ -97,6 +103,46 @@ def load_dataset(
     )
 
     return train_dataset, val_dataset
+
+
+def load_audio_dataset(config, batch_size: int = 16, num_workers: int = 0):
+    """Stage 1 audio train/val loaders (WavCaps AudioSet_SL), when x_modality="audio".
+
+    Mirrors ``load_dataset``'s "return two DataLoaders" contract but for the audio
+    side. transform/tokenizer are left None here and installed later by the feature
+    pipeline (FeatureStore sets the waveform transform for audio extraction and the
+    tokenizer + loading_type for text extraction), exactly as the image path does.
+    Only the training split is built here — eval (Clotho / AudioCaps test) is loaded
+    separately by src/eval.py, same as the image path.
+
+    The train/val split is the reproducible seeded holdout inside WavCapsDataset
+    (fixed on the post-blacklist clip list before missing/0.0s drops).
+    """
+    a = config["features"]["audio"]
+    common = dict(
+        captions_json=a["captions_json"],
+        audio_dir=a["audio_dir"],
+        blacklists=a.get("blacklists", []),
+        val_size=a.get("val_size", 2500),
+        seed=a.get("seed", 42),
+        expect_n=a.get("expect_n"),
+    )
+    train_ds = WavCapsDataset(split="train", **common)
+    val_ds = WavCapsDataset(split="val", **common)
+    # Stable cache-name for both splits (suffix carries train/val); avoids the
+    # default type-name only if a caller wants to override.
+    train_ds.name = val_ds.name = a.get("name", "WavCapsDataset")
+    logger.info(
+        f"audio train/val: {len(train_ds)} / {len(val_ds)} clips "
+        f"(blacklist dropped {train_ds.n_dropped_blacklist}, "
+        f"zero/missing train {train_ds.n_dropped_zero}/{train_ds.n_missing_audio})"
+    )
+    mk = lambda ds: DataLoader(
+        ds, batch_size=batch_size, drop_last=False, shuffle=False,
+        pin_memory=True, num_workers=num_workers,
+        collate_fn=AudioTextDataset.collate_fn,
+    )
+    return mk(train_ds), mk(val_ds)
 
 
 def load_unimodal_data(config, data_path):
@@ -191,17 +237,37 @@ def run(
         config["random_state"] = seed
         logger.info(f"Seed overridden from CLI: random_state={seed}")
 
+    # Output contract: everything for this run lands under results/<run_id>/.
+    # run_id (config stem + seed) is injected into the config so the trainer writes
+    # its checkpoints there; we also add a train.log file sink and snapshot the
+    # merged config so the run directory is self-describing.
+    from src.utils import run_io
+    save_path = config["paths"]["save_path"]
+    run_id = run_io.derive_run_id(config_path, config["random_state"])
+    config["run_id"] = run_id
+    run_io.add_file_logger(save_path, run_id, "train")
+    run_io.snapshot_config(save_path, run_id, config)
+    logger.info(f"[output] run_id={run_id} -> {run_io.run_dir(save_path, run_id)}")
+
     data_path = Path(config["paths"]["data_path"])
-    train_dataset, val_dataset = load_dataset(
-        dataset_name=config["features"]["dataset"],
-        data_path=data_path,
-        batch_size=config["features"]["batch_size"],
-        num_workers=config["features"]["num_workers"],
-        label_templates=config["features"]["label_templates"],
-        template_key=config["features"]["template_key"],
-        precompute_captions=config["features"]["precompute_captions"],
-        selection_path=config["features"].get("selection_path"),
-    )
+    if config["features"].get("x_modality") == "audio":
+        # Stage 1: the "image side" is audio (BEATs); build WavCaps train/val.
+        train_dataset, val_dataset = load_audio_dataset(
+            config=config,
+            batch_size=config["features"]["batch_size"],
+            num_workers=config["features"]["num_workers"],
+        )
+    else:
+        train_dataset, val_dataset = load_dataset(
+            dataset_name=config["features"]["dataset"],
+            data_path=data_path,
+            batch_size=config["features"]["batch_size"],
+            num_workers=config["features"]["num_workers"],
+            label_templates=config["features"]["label_templates"],
+            template_key=config["features"]["template_key"],
+            precompute_captions=config["features"]["precompute_captions"],
+            selection_path=config["features"].get("selection_path"),
+        )
 
     # Additional single-modality data for structure_reg only (None otherwise;
     # the contrastive loss uses the paired train_dataset above).

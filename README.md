@@ -56,15 +56,44 @@ The pipeline is two entry points, optionally chained by `run_pipeline.sh`:
 
 ```bash
 # train: features (cache, or extract on a miss) -> alignment layers -> checkpoint
-python -m src.train --config_path configs/pal/vits_minilm/token_k512.yaml
+python -m src.train --config_path configs/pal/vitl_roberta/token_k512.yaml
 
 # eval: load a checkpoint -> retrieval + zero-shot classification
 python -m src.eval --config_path <config> --ckpt <checkpoint.pth> \
-    --zs cifar100,stl10 --rt flickr30,coco_karpathy
+    --label <any> --zs cifar100,stl10 --rt flickr30,coco_karpathy
 
-# or both, chained (train then eval):
-CKPT=<checkpoint.pth> bash run_pipeline.sh configs/pal/vits_minilm/token_k512.yaml
+# zero-shot segmentation / phrase grounding (their own CLIs)
+python -m src.evaluation.zero_shot_segmentation --config_path <config> --checkpoint <ckpt> ...
+python -m src.evaluation.grounding --config_path <config> --ckpt <ckpt> --method anchor_codebook ...
+
+# or train+eval chained:
+CKPT=<checkpoint.pth> bash run_pipeline.sh configs/pal/vitl_roberta/token_k512.yaml
 ```
+
+Multi-seed runs: repeat training with `--seed 42`, `--seed 44`, `--seed 123`.
+Data-scale sweeps: set `training.n_random_subsample_train`.
+
+## Results & logs — the output contract
+
+Everything a run produces is written to a single self-describing directory under
+`results/` (no wandb account required — wandb is an optional mirror):
+
+```
+results/<run_id>/                      # run_id = <config-stem>_seed<N>, e.g.
+                                       #   pal-vitl_roberta-token_k512_seed44
+├── config.yaml                        # the exact merged config used
+├── checkpoints/checkpoint-epoch<N>.pth
+├── train.log / eval.log / grounding.log
+└── eval/
+    ├── retrieval.csv  zero_shot.csv  grounding.csv   # (segmentation.csv)
+    └── confusion/<dataset>.csv        # raw confusion matrices (per-class recoverable)
+```
+
+- `run_id` is derived from the config path + seed, so `src.train` and `src.eval`
+  agree on the directory without any flag.
+- Eval CSVs are **tidy-long**: one row per scalar measurement with columns
+  `run_id, seed, task, dataset, direction, metric, value`. Aggregate across seeds
+  (e.g. mean±std per method/dataset) downstream from these files.
 
 ## Configuration
 
@@ -88,9 +117,12 @@ PAL_working/
 │   │   └── backbones/       # frozen feature extractors (LLM / vision loaders)
 │   ├── training/            # trainers, loss, optim
 │   ├── features/            # FeatureStore (extract-or-load) + FeatureSpec
-│   ├── datasets/            # dataset loading
-│   ├── evaluation/          # retrieval + zero-shot (+ standalone segmentation CLI)
-│   └── utils/
+│   ├── datasets/            # dataset loading + grounding_prep (build grounding JSONL)
+│   ├── evaluation/          # retrieval, zero-shot, segmentation, grounding CLIs
+│   └── utils/               # checkpoint, run_io (output contract), yaml_loader, ...
+├── scripts/
+│   ├── analysis/            # learned-anchor analysis (Fig 7/8); not the main eval
+│   └── vlm_baselines/       # external VLM references (CLIP/CONCH/…, separate envs)
 ├── run_pipeline.sh          # train -> eval chain
 └── data/, results/          # datasets / outputs (gitignored)
 ```

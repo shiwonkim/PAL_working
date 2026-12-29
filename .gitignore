@@ -357,3 +357,12 @@ _journal_A1A2D1_backup/
 results_new/features/
 results_new/alignment-*/
 experiments/vision_deepen/
+
+# Internal-only (kept on disk, OUT of the public line):
+# CLAUDE.md = refactor/agent guide (leaks private repo paths); docs/ = stale
+# refactor notes + follow-up plans. Public entry point is README.md.
+# docs/data_setup.md is the exception — a public reproduction doc the README links.
+# (glob the contents, not the dir, so the one file can be re-included)
+/CLAUDE.md
+/docs/*
+!/docs/data_setup.md

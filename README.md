@@ -32,8 +32,8 @@ A prebuilt environment image is on Docker Hub
 PyTorch 2.1.2+cu118 and all dependencies. Code and data are mounted at runtime.
 
 ```bash
-git clone <this-repo> PAL_working && cd PAL_working
-bash docker/launch.sh /path/to/PAL_working /path/to/data
+git clone <this-repo> PAL && cd PAL
+bash docker/launch.sh /path/to/PAL /path/to/data
 ```
 See [`docker/README.md`](docker/README.md) for details.
 
@@ -106,7 +106,7 @@ YAML configs live in `configs/`, one directory per alignment method:
 ## Project Structure
 
 ```
-PAL_working/
+PAL/
 ├── configs/                 # YAML configs (one dir per method)
 ├── docker/                  # environment image (Dockerfile, requirements, launch.sh)
 ├── docs/                    # data_setup.md + refactor notes

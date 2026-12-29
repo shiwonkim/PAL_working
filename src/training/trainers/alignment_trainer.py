@@ -84,6 +84,10 @@ class PreparedFeatures:
     text_mask_val: Optional[torch.Tensor]
     additional_image_features: Optional[torch.Tensor]
     additional_text_features: Optional[torch.Tensor]
+    # Image-side padding mask (True=valid). None for image (ViT: all tokens valid);
+    # set only when the image side is audio (BEATs, short clips zero-padded).
+    image_mask_train: Optional[torch.Tensor] = None
+    image_mask_val: Optional[torch.Tensor] = None
 
 
 class AlignmentTrainer(Trainer):
@@ -123,6 +127,11 @@ class AlignmentTrainer(Trainer):
         self.save_path = Path(config["paths"]["save_path"])
         self.llm_model_name = llm_model_name
         self.lvm_model_name = lvm_model_name
+        # Stage 1: the "image side" of the alignment can be audio (BEATs). Opt-in via
+        # features.x_modality="audio"; default "image" leaves the image–text path
+        # untouched. The audio encoder checkpoint/cache name comes from aud_model_name.
+        self.x_modality = self.config["features"].get("x_modality", "image")
+        self.aud_model_name = self.config["features"].get("aud_model_name", lvm_model_name)
         self.eval_zero_shot_datasets = eval_zero_shot_datasets
         self.eval_retrieval_datasets = eval_retrieval_datasets
 
@@ -241,14 +250,23 @@ class AlignmentTrainer(Trainer):
             logger.debug('Loaded "df_alignment" from disk.')
         else:
             if self.config["layer_selection"]["type"] == "random":
-                sel_samples = np.random.choice(
+                n_sel = min(
+                    self.config["layer_selection"]["n_samples"],
                     image_features.shape[0],
-                    min(
-                        self.config["layer_selection"]["n_samples"],
-                        image_features.shape[0],
-                    ),
-                    replace=False,
                 )
+                # Opt-in reproducible sampling: with a seed the chosen rows (hence
+                # the mutual-kNN layer pick) are deterministic across machines —
+                # needed for the two-server Stage-1 pin. Absent a seed this falls
+                # back to the legacy global-RNG behavior (main runs unchanged).
+                _sel_seed = self.config["layer_selection"].get("seed")
+                if _sel_seed is not None:
+                    sel_samples = np.random.default_rng(_sel_seed).choice(
+                        image_features.shape[0], n_sel, replace=False
+                    )
+                else:
+                    sel_samples = np.random.choice(
+                        image_features.shape[0], n_sel, replace=False
+                    )
             else:
                 raise ValueError(
                     f"Unknown layer selection type: {self.config['layer_selection']['type']}"
@@ -462,21 +480,40 @@ class AlignmentTrainer(Trainer):
         train_loader = self._subsampled_loader(self.train_dataset, max_train)
         val_loader = self._subsampled_loader(self.val_dataset, max_val)
 
-        # Token-level (pool=none) specs pinned at the selected layers.
+        # Token-level (pool=none) specs pinned at the selected layers. The "image
+        # side" follows x_modality (image or audio); audio uses layer_aud/clip tag.
         img_spec = FeatureSpec.for_training(
-            self.config, "image", layer_index=img_layer_idx
+            self.config, self.x_modality, layer_index=img_layer_idx
         )
         txt_spec = FeatureSpec.for_training(
             self.config, "text", layer_index=txt_layer_idx
         )
+        is_audio = self.x_modality == "audio"
+
+        def _dataset_name(loader):
+            ds = loader.dataset
+            return ds.name if hasattr(ds, "name") else type(ds).__name__
 
         def _img(loader, split, n):
+            suffix = img_spec.cache_suffix(split, subsample_n=n)
+            if is_audio:
+                return self.feature_store.get_audio_features(
+                    loader=loader, aud_model_name=self.aud_model_name,
+                    suffix=suffix, pool=img_spec.pool, layer_index=img_spec.layer_index,
+                )
             return self.get_image_features(
-                loader=loader,
-                lvm_model_name=self.lvm_model_name,
-                suffix=img_spec.cache_suffix(split, subsample_n=n),
-                pool=img_spec.pool,
-                layer_index=img_spec.layer_index,
+                loader=loader, lvm_model_name=self.lvm_model_name,
+                suffix=suffix, pool=img_spec.pool, layer_index=img_spec.layer_index,
+            )
+
+        def _img_mask(loader, split, n):
+            # Image (ViT) uses all tokens -> no mask. Audio: load the sidecar saved
+            # by get_audio_features (None when padding-free, e.g. Clotho).
+            if not is_audio:
+                return None
+            return self.feature_store.load_audio_mask(
+                self.aud_model_name, _dataset_name(loader),
+                img_spec.cache_suffix(split, subsample_n=n),
             )
 
         def _txt(loader, split, n):
@@ -499,9 +536,11 @@ class AlignmentTrainer(Trainer):
             "img_train": _img(train_loader, "train", max_train),
             "txt_train": _txt(train_loader, "train", max_train),
             "txt_mask_train": _mask(train_loader, "train", max_train),
+            "img_mask_train": _img_mask(train_loader, "train", max_train),
             "img_val": _img(val_loader, "val", max_val),
             "txt_val": _txt(val_loader, "val", max_val),
             "txt_mask_val": _mask(val_loader, "val", max_val),
+            "img_mask_val": _img_mask(val_loader, "val", max_val),
         }
 
     def _load_or_build_text_mask(
@@ -517,28 +556,54 @@ class AlignmentTrainer(Trainer):
         img_layer_idx: int,
         txt_layer_idx: int,
     ):
-        """Load (or extract) token features + text mask for a retrieval eval set.
+        """Load (or extract) token features + masks for a retrieval eval set.
 
         Pool/layer are passed explicitly to FeatureStore (token-level specs) with
         a distinct ``eval-*`` suffix so it does not collide with training caches.
+
+        Returns ``(img_feats, txt_feats, txt_mask, x_mask)``. ``x_mask`` is the
+        non-text side's padding mask (True=valid): the audio padding mask when
+        ``x_modality == "audio"``, else None. It is also None for an audio eval set
+        with no padding at all -- Clotho clips are all >= clip_seconds so the
+        waveform transform only crops, and ``get_audio_features`` writes no sidecar.
+        A missing mask means "all tokens valid", NOT an error (agreed protocol).
         """
+        is_audio = self.x_modality == "audio"
+        # The non-text side follows x_modality, so audio reads layer_aud / pool_aud
+        # and gets the -c{clip_seconds} cache tag (mirrors the training path in
+        # _load_token_features_for_layer).
         img_spec = FeatureSpec.for_retrieval(
-            self.config, "image", layer_index=img_layer_idx
+            self.config, self.x_modality, layer_index=img_layer_idx
         )
         txt_spec = FeatureSpec.for_retrieval(
             self.config, "text", layer_index=txt_layer_idx
         )
+        ds = eval_loader.dataset
+        ds_name = ds.name if hasattr(ds, "name") else type(ds).__name__
         # Eval cache MUST stay aligned 1:1 with the eval text cache (same row
         # count) because the retrieval per-batch loop slices both with a shared
         # `i` index. Disable image dedup here.
-        img_feats = self.get_image_features(
-            loader=eval_loader,
-            lvm_model_name=self.lvm_model_name,
-            suffix=img_spec.cache_suffix("eval"),
-            pool=img_spec.pool,
-            layer_index=img_spec.layer_index,
-            allow_image_dedup=False,
-        )
+        x_mask = None
+        if is_audio:
+            img_feats = self.feature_store.get_audio_features(
+                loader=eval_loader,
+                aud_model_name=self.aud_model_name,
+                suffix=img_spec.cache_suffix("eval"),
+                pool=img_spec.pool,
+                layer_index=img_spec.layer_index,
+            )
+            x_mask = self.feature_store.load_audio_mask(
+                self.aud_model_name, ds_name, img_spec.cache_suffix("eval")
+            )
+        else:
+            img_feats = self.get_image_features(
+                loader=eval_loader,
+                lvm_model_name=self.lvm_model_name,
+                suffix=img_spec.cache_suffix("eval"),
+                pool=img_spec.pool,
+                layer_index=img_spec.layer_index,
+                allow_image_dedup=False,
+            )
         txt_feats = self.get_text_features(
             loader=eval_loader,
             llm_model_name=self.llm_model_name,
@@ -551,7 +616,7 @@ class AlignmentTrainer(Trainer):
             llm_model_name=self.llm_model_name,
             suffix=txt_spec.cache_suffix("eval"),
         )
-        return img_feats, txt_feats, txt_mask
+        return img_feats, txt_feats, txt_mask, x_mask
 
     def prepare_features(
         self,
@@ -898,6 +963,8 @@ class AlignmentTrainer(Trainer):
         token_level = self.token_level
         layer_text_mask_train = None
         layer_text_mask_val = None
+        layer_image_mask_train = None
+        layer_image_mask_val = None
         if token_level:
             # Free the all-layer pooled caches (train-cls / train-avg) and their
             # layer-slice views BEFORE loading the token features. The override
@@ -926,6 +993,8 @@ class AlignmentTrainer(Trainer):
             layer_text_features_val = token_bundle["txt_val"]
             layer_text_mask_train = token_bundle["txt_mask_train"]
             layer_text_mask_val = token_bundle["txt_mask_val"]
+            layer_image_mask_train = token_bundle["img_mask_train"]
+            layer_image_mask_val = token_bundle["img_mask_val"]
 
             # Apply drop_duplicates to token features so the token
             # path matches the CLS path's caption-image dedup
@@ -954,6 +1023,9 @@ class AlignmentTrainer(Trainer):
                 layer_text_mask_train = _apply_if_full(
                     layer_text_mask_train, full_train_n, sel_train_indices
                 )
+                layer_image_mask_train = _apply_if_full(
+                    layer_image_mask_train, full_train_n, sel_train_indices
+                )
             if sel_val_indices is not None:
                 full_val_n = len(sel_val_indices)
                 layer_image_features_val = _apply_if_full(
@@ -964,6 +1036,9 @@ class AlignmentTrainer(Trainer):
                 )
                 layer_text_mask_val = _apply_if_full(
                     layer_text_mask_val, full_val_n, sel_val_indices
+                )
+                layer_image_mask_val = _apply_if_full(
+                    layer_image_mask_val, full_val_n, sel_val_indices
                 )
 
             # NOTE: in token_level mode the `_load_token_features_for_layer`
@@ -990,6 +1065,8 @@ class AlignmentTrainer(Trainer):
                     layer_text_features_train = layer_text_features_train[valid]
                     if layer_text_mask_train is not None:
                         layer_text_mask_train = layer_text_mask_train[valid]
+                    if layer_image_mask_train is not None:
+                        layer_image_mask_train = layer_image_mask_train[valid]
 
             logger.debug(
                 f"TOKEN TRAIN - img: {tuple(layer_image_features_train.shape)}, "
@@ -1132,6 +1209,8 @@ class AlignmentTrainer(Trainer):
             text_mask_val=layer_text_mask_val,
             additional_image_features=layer_additional_image_features,
             additional_text_features=layer_additional_text_features,
+            image_mask_train=layer_image_mask_train,
+            image_mask_val=layer_image_mask_val,
         )
 
     def fit(
@@ -1169,6 +1248,8 @@ class AlignmentTrainer(Trainer):
         layer_text_features_val = prepared.text_features_val
         layer_text_mask_train = prepared.text_mask_train
         layer_text_mask_val = prepared.text_mask_val
+        layer_image_mask_train = prepared.image_mask_train
+        layer_image_mask_val = prepared.image_mask_val
         layer_additional_image_features = prepared.additional_image_features
         layer_additional_text_features = prepared.additional_text_features
         token_level = self.token_level
@@ -1311,6 +1392,10 @@ class AlignmentTrainer(Trainer):
         if self.config["training"]["early_stopping"]:
             early_stopping = EarlyStopping(
                 patience=self.config["training"]["early_stopping_patience"],
+                # EarlyStopping's own default is min_delta=0, so an absent config key
+                # reproduces the previous behaviour exactly. audio_sep.yaml sets 1e-3:
+                # noise-level val-loss drops were resetting patience on the audio runs.
+                min_delta=self.config["training"].get("early_stopping_min_delta", 0),
                 log_messages=True,
             )
         best_epoch = 0
@@ -1336,6 +1421,7 @@ class AlignmentTrainer(Trainer):
                 additional_text_features=layer_additional_text_features,
                 wandb_prefix=f"{layer_comb_str}/",
                 text_mask=layer_text_mask_train,
+                image_mask=layer_image_mask_train,
             )
             train_step += steps
 
@@ -1349,6 +1435,7 @@ class AlignmentTrainer(Trainer):
                     alignment_text=alignment_text,
                     wandb_prefix=f"{layer_comb_str}/",
                     text_mask=layer_text_mask_val,
+                    image_mask=layer_image_mask_val,
                 )
             pbar.set_description(
                 f"Train loss: {train_loss:.4f}, Val loss: {val_loss:.4f}"
@@ -1550,6 +1637,7 @@ class AlignmentTrainer(Trainer):
         additional_text_features: Optional[torch.Tensor] = None,
         wandb_prefix: str = "",
         text_mask: Optional[torch.Tensor] = None,
+        image_mask: Optional[torch.Tensor] = None,
     ):
         num_samples = image_features.shape[0]
 
@@ -1644,17 +1732,20 @@ class AlignmentTrainer(Trainer):
             text_mask_batch = (
                 text_mask[idx].to(self.device) if text_mask is not None else None
             )
+            image_mask_batch = (
+                image_mask[idx].to(self.device) if image_mask is not None else None
+            )
             if use_grad_ckpt:
                 # use_reentrant=False so checkpointing works even though the
                 # frozen feature inputs don't require grad (only params do).
                 aligned_image_feats = checkpoint(
-                    alignment_image, image_feats, None, use_reentrant=False
+                    alignment_image, image_feats, image_mask_batch, use_reentrant=False
                 )
                 aligned_text_feats = checkpoint(
                     alignment_text, text_feats, text_mask_batch, use_reentrant=False
                 )
             else:
-                aligned_image_feats = alignment_image(image_feats)
+                aligned_image_feats = alignment_image(image_feats, mask=image_mask_batch)
                 aligned_text_feats = alignment_text(text_feats, mask=text_mask_batch)
 
             # additional unimodal data
@@ -1847,6 +1938,7 @@ class AlignmentTrainer(Trainer):
         alignment_text: torch.nn.Module,
         wandb_prefix: str = "",
         text_mask: Optional[torch.Tensor] = None,
+        image_mask: Optional[torch.Tensor] = None,
     ):
         num_samples = image_features.shape[0]
 
@@ -1863,7 +1955,12 @@ class AlignmentTrainer(Trainer):
             image_feats = image_feats.float().cuda()
             text_feats = text_feats.float().cuda()
 
-            aligned_image_feats = alignment_image(image_feats)
+            image_mask_batch = (
+                image_mask[i : i + self.train_batch_size].to(self.device)
+                if image_mask is not None
+                else None
+            )
+            aligned_image_feats = alignment_image(image_feats, mask=image_mask_batch)
             text_mask_batch = (
                 text_mask[i : i + self.train_batch_size].to(self.device)
                 if text_mask is not None
@@ -2389,11 +2486,13 @@ class AlignmentTrainer(Trainer):
                 pin_memory=False,
             )
             eval_text_mask = None
+            eval_x_mask = None
             if token_level_retrieval:
                 (
                     image_features_val,
                     text_features_val,
                     eval_text_mask,
+                    eval_x_mask,
                 ) = self._load_eval_token_features(
                     eval_loader=eval_loader,
                     img_layer_idx=image_layer_idx,
@@ -2417,10 +2516,12 @@ class AlignmentTrainer(Trainer):
             if (
                 self.config["evaluation"]["drop_duplicates"]
                 and hasattr(eval_loader.dataset, "df")
-                and "image_path" in eval_loader.dataset.df.columns
+                and (
+                    "audio_path" if self.x_modality == "audio" else "image_path"
+                ) in eval_loader.dataset.df.columns
             ):
                 unique_val_indices = eval_loader.dataset.df.drop_duplicates(
-                    subset="image_path"
+                    subset="audio_path" if self.x_modality == "audio" else "image_path"
                 ).index
                 image_features_val = image_features_val[unique_val_indices]
                 text_features_val = text_features_val[unique_val_indices]
@@ -2448,7 +2549,15 @@ class AlignmentTrainer(Trainer):
                 text_feats = text_feats.float().to(self.device)
 
                 if token_level_retrieval:
-                    image_feats = alignment_image(image_feats)
+                    # Audio: ignore zero-padded tail tokens, exactly as training did.
+                    # Image runs have eval_x_mask=None -> mask=None -> unchanged.
+                    if eval_x_mask is not None:
+                        image_feats = alignment_image(
+                            image_feats,
+                            mask=eval_x_mask[i : i + self.eval_batch_size].to(self.device),
+                        )
+                    else:
+                        image_feats = alignment_image(image_feats)
                     if eval_text_mask is not None:
                         batch_mask = eval_text_mask[
                             i : i + self.eval_batch_size
@@ -2467,11 +2576,15 @@ class AlignmentTrainer(Trainer):
             aligned_text_feats = torch.cat(aligned_text_feats).cpu()
 
             df = e_dataset.df if hasattr(e_dataset, "df") else None
+            # The "item" column the gallery is grouped/deduped by. Audio datasets
+            # carry audio_path (ClothoDataset explodes 5 captions per clip into 5
+            # rows sharing one path), image datasets carry image_path.
+            item_col = "audio_path" if self.x_modality == "audio" else "image_path"
             recalls_i2t = retrieval_metrics_df(
                 image_embeds=aligned_image_feats,
                 text_embeds=aligned_text_feats,
                 df=df,
-                image_column="image_path",
+                image_column=item_col,
                 k_values=[1, 5, 10],
                 batch_size=self.eval_batch_size,
             )
@@ -2483,7 +2596,7 @@ class AlignmentTrainer(Trainer):
                 text_embeds=aligned_text_feats,
                 image_embeds=aligned_image_feats,
                 df=df,
-                image_column="image_path",
+                image_column=item_col,
                 k_values=[1, 5, 10],
                 batch_size=self.eval_batch_size,
             )

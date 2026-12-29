@@ -33,6 +33,7 @@ from tqdm import tqdm
 from src.datasets.coco_dataset import LoadingType
 from src.models.backbones.text_models import load_llm, load_tokenizer
 from src.models.backbones.vision_models import load_lvm
+from src.models.backbones.audio_models import load_audio_encoder
 from src.utils.utils import set_transform_dataset
 
 
@@ -82,6 +83,18 @@ class FeatureStore:
             lvm_model_name,
             img_size=self.config["features"].get("img_size"),
             device=self.device,
+        )
+
+    def get_audio(self, aud_model_name: str):
+        # Thin wrapper over backbones.audio_models.load_audio_encoder (BEATs).
+        # ``aud_model_name`` names the cache; the checkpoint path + clip length
+        # come from config (mirrors get_lvm supplying img_size/device). If
+        # ``aud_ckpt`` is unset the name is treated as the checkpoint path.
+        feats = self.config["features"]
+        return load_audio_encoder(
+            feats.get("aud_ckpt", aud_model_name),
+            device=self.device,
+            clip_seconds=feats.get("clip_seconds", 10.0),
         )
 
     # ------------------------------------------------------------------
@@ -180,11 +193,22 @@ class FeatureStore:
                     raise NotImplementedError(f"unknown pooling {pool_txt_mode}")
 
                 if pool_txt_mode == "none":
-                    feats_cpu = feats.to(dtype=torch.float16).cpu()
+                    # bfloat16 (not float16): fp16's +/-65504 range overflows for
+                    # large-activation LLMs (e.g. Gemma3/MedGemma layer hidden states
+                    # hit inf), which then NaNs the CLIP log_softmax. bf16 has fp32's
+                    # range at the same 2 bytes, matching the pooled path's dtype.
+                    #
+                    # SCOPE (agreed across servers, findings (5)): this applies to NEWLY
+                    # extracted caches, i.e. the audio-caption text features. Existing
+                    # fp16-era COCO/Flickr retrieval caches must be REUSED, not
+                    # re-extracted -- re-extracting them in bf16 can move the published
+                    # retrieval reproduction. Loading an fp16 cache still works (dtype
+                    # is read from the file); only a fresh extraction changes dtype.
+                    feats_cpu = feats.to(dtype=torch.bfloat16).cpu()
                     if llm_feats is None:
                         _, T, D = feats_cpu.shape
                         llm_feats = torch.empty(
-                            (total_n, T, D), dtype=torch.float16
+                            (total_n, T, D), dtype=torch.bfloat16
                         )
                     bs = feats_cpu.shape[0]
                     llm_feats[offset : offset + bs] = feats_cpu
@@ -419,6 +443,145 @@ class FeatureStore:
         logger.debug(f"Saved features to: {save_path}")
         del vision_model
         return lvm_feats
+
+    def get_audio_features(
+        self,
+        loader,
+        aud_model_name: str,
+        suffix: str = "",
+        dataset_name: Optional[str] = None,
+        pool: Optional[str] = None,
+        layer_index: Optional[int] = None,
+    ):
+        """Extract-or-load audio token features (mirror of ``get_image_features``).
+
+        The BEATs wrapper returns per-block token features ``{layer.i: (B,T,D)}``
+        exactly like the vision encoder's block dict, so the ``pool="none"``
+        streaming path is identical; we select ``layer_aud`` and store float16.
+        No extraction-time dedup: WavCaps train has 1 caption/clip (no dup) and the
+        5-caption Clotho eval cache is stored duplicated like the image eval caches
+        (retrieval dedups the gallery by ``audio_path``).
+        """
+        pool_mode = pool if pool is not None else self.config["features"].get("pool_aud", "none")
+        layer_aud = (
+            layer_index if layer_index is not None
+            else self.config["features"].get("layer_aud")
+        )
+        if hasattr(loader.dataset, "name"):
+            dataset_name = loader.dataset.name
+        elif dataset_name is None:
+            dataset_name = type(loader.dataset).__name__
+        save_path = FeatureStore.cache_path(
+            m_name=aud_model_name, d_name=dataset_name,
+            save_path=self.save_path, suffix=suffix,
+        )
+
+        if save_path.exists():
+            aud_feats = torch.load(str(save_path), weights_only=False, mmap=True)["features"]
+            logger.debug(f"Loaded features from: {save_path}")
+            return aud_feats
+
+        audio_model, audio_transform = self.get_audio(aud_model_name)
+        loader.dataset.transform = audio_transform
+
+        # Padding mask (findings §2): short clips are zero-padded to clip_seconds, so
+        # their tail tokens are silence. Build a sample-level padding mask from each
+        # clip's duration (df["duration"]) and let BEATs reduce it to a token-level
+        # VALID mask, saved as a sidecar so PAL can ignore padded tokens. No duration
+        # column (e.g. Clotho, cropped to >= clip_seconds) -> no padding -> no mask.
+        df = getattr(loader.dataset, "df", None)
+        durations = df["duration"].to_numpy() if (df is not None and "duration" in df.columns) else None
+        target_len = getattr(audio_transform, "target_len", None)
+        sr = getattr(audio_transform, "sample_rate", 16000)
+        clip_s = getattr(audio_transform, "clip_seconds", None)
+        build_mask = durations is not None and target_len is not None and clip_s is not None
+
+        aud_feats = None
+        aud_mask = None
+        offset = 0
+        row_off = 0
+        total_n = len(loader.dataset)
+        for batch in tqdm(loader, total=len(loader), file=sys.stdout):
+            audios, _ = batch
+            with torch.no_grad():
+                audios = audios.to(self.device, non_blocking=True)
+                bs = audios.shape[0]
+                pad = None
+                if build_mask:
+                    valid = np.minimum(durations[row_off : row_off + bs], clip_s) * sr
+                    valid = torch.from_numpy(valid).long().clamp(max=target_len)
+                    ar = torch.arange(target_len)
+                    pad = (ar.unsqueeze(0) >= valid.unsqueeze(1)).to(self.device)  # True=padding
+                out = audio_model(audios, pad)                  # {layer.i: (B,T,D)}
+                vmask = audio_model.last_valid_mask             # (B,T) True=valid or None
+                # pop + shape-check: last_valid_mask is stateful (overwritten per
+                # forward). Clear it and assert alignment to this batch so a stray
+                # interleaved forward crashes loudly instead of silently reusing a
+                # stale mask (findings #05 §5.2a).
+                audio_model.last_valid_mask = None
+                assert vmask is None or vmask.shape[0] == audios.shape[0]
+                if pool_mode == "none":
+                    assert layer_aud is not None
+                    feats = torch.stack(list(out.values())).permute(1, 0, 2, 3)
+                    feats = feats[:, layer_aud, :, :]
+                elif pool_mode == "mean":
+                    if vmask is not None:
+                        m = vmask.unsqueeze(-1).float()
+                        feats = torch.stack(
+                            [(v * m).sum(1) / m.sum(1).clamp(min=1) for v in out.values()]
+                        ).permute(1, 0, 2)
+                    else:
+                        feats = torch.stack([v.mean(1) for v in out.values()]).permute(1, 0, 2)
+                else:
+                    raise NotImplementedError(f"unknown audio pooling {pool_mode}")
+
+                if pool_mode == "none":
+                    feats_cpu = feats.to(dtype=torch.float16).cpu()
+                    if aud_feats is None:
+                        _, T, D = feats_cpu.shape
+                        aud_feats = torch.empty((total_n, T, D), dtype=torch.float16)
+                        if vmask is not None:
+                            aud_mask = torch.ones((total_n, T), dtype=torch.bool)
+                    aud_feats[offset : offset + bs] = feats_cpu
+                    if aud_mask is not None:
+                        aud_mask[offset : offset + bs] = vmask.cpu()
+                    offset += bs
+                else:
+                    if aud_feats is None:
+                        aud_feats = []
+                    aud_feats.append(feats.cpu())
+                row_off += bs
+        if pool_mode == "none":
+            if offset < total_n:
+                aud_feats = aud_feats[:offset]
+                if aud_mask is not None:
+                    aud_mask = aud_mask[:offset]
+        else:
+            aud_feats = torch.cat(aud_feats).cpu()
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_dict = {"features": aud_feats}
+        if hasattr(loader.dataset, "df"):
+            save_dict["dataframe"] = loader.dataset.df
+        torch.save(save_dict, save_path)
+        if aud_mask is not None:
+            mask_path = save_path.with_name(save_path.stem + "_mask.npy")
+            torch.save({"mask": aud_mask}, mask_path)
+            logger.debug(f"Saved audio padding mask to: {mask_path}")
+        logger.debug(f"Saved features to: {save_path}")
+        del audio_model
+        return aud_feats
+
+    def load_audio_mask(self, aud_model_name, dataset_name, suffix):
+        """Load the token-level VALID mask sidecar saved by ``get_audio_features``.
+
+        Returns ``(N, T)`` bool (True=valid), or ``None`` when no sidecar exists
+        (e.g. Clotho: clips >= clip_seconds -> cropped, no padding -> all valid).
+        """
+        p = FeatureStore.cache_path(aud_model_name, dataset_name, self.save_path, suffix)
+        mp = p.with_name(p.stem + "_mask.npy")
+        if mp.exists():
+            return torch.load(str(mp), weights_only=False, mmap=True)["mask"]
+        return None
 
     # ------------------------------------------------------------------
     # Image-dedup helpers (extraction-time)

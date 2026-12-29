@@ -86,5 +86,18 @@ def load_alignment_layer(
     # matches what was saved (FA/SAIL select submodules).
     if hasattr(module, "set_modality"):
         module.set_modality(entry.get("modality") or modality)
-    module.load_state_dict(entry["state_dict"])
+    # Optional fixed feature-transform buffers (center/whiten) are registered
+    # lazily (only when used), so a fresh module doesn't have them. Pre-register
+    # from the saved shapes so the strict load below restores them; checkpoints
+    # without a transform have no such keys and are unaffected.
+    #
+    # Ported on its own (findings #07): the center/whiten FEATURE is not ported to
+    # this server (aud_sep only), but this loader patch is a pure no-op when the
+    # buffers are absent, and without it a checkpoint that DOES carry them (e.g.
+    # one crossing over from the bl_raw server) fails the strict load.
+    sd = entry["state_dict"]
+    for bk in ("feat_mean", "feat_whiten"):
+        if bk in sd:
+            module.register_buffer(bk, torch.empty_like(sd[bk]))
+    module.load_state_dict(sd)
     return module.to(device).eval()

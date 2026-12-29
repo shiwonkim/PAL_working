@@ -1,0 +1,109 @@
+defaults: !include ../../default.yaml
+
+# Stage 1 — aud_sep (spec §3.1, baseline; the aud_sep server runs this). Same as
+# aud_txtfix EXCEPT the text anchors are random-init + trainable (NO init_text_anchors_from),
+# i.e. audio and text get their OWN separate anchor sets. This is the baseline the
+# shared-anchor aud_txtfix (3.2) is compared against (and the input to the 3.1b text
+# bridge). Audio still occupies the image side; text is Qwen layer 23.
+overrides:
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"   # unused (audio side)
+
+    features:
+        dataset: "wavcaps"
+        batch_size: 64
+        num_workers: 0
+        # BEATs (audio) layer = final block (layer.0=patch embed, layer.{i+1}=block i,
+        # 12 blocks -> layer.12). Chosen by convention, NOT by mutual-kNN: BEATs'
+        # own extract_features() exposes only this layer and every reference audio-text
+        # pipeline (CLAP / WavCaps) uses it, and with layer_norm_first=False (verified
+        # in BEATs_iter3.pt cfg) layer.12 is bit-identical to extract_features().
+        # Joint mutual-kNN selection is moot here anyway: layer_txt is pinned to 23 by
+        # spec, and the selection skip condition requires BOTH to be null.
+        # Must be reported as a protocol deviation in the supplementary.
+        layer_img: 12
+        layer_txt: 23                 # text pinned to Qwen-23 for both conditions (spec §1)
+        pool_txt: "last"
+        x_modality: "audio"
+        aud_model_name: "BEATs_iter3"
+        aud_ckpt: "models_ckpt/beats/BEATs_iter3.pt"
+        clip_seconds: 10.0
+        pool_aud: "none"
+        audio:
+            captions_json: "data/wavcaps/json_files/AudioSet_SL/as_final.json"
+            audio_dir: "data/wavcaps/AudioSet_SL_flac"
+            blacklists:
+                - "data/wavcaps/json_files/blacklist/blacklist_exclude_test_ac.json"
+                - "data/wavcaps/json_files/blacklist/blacklist_exclude_ub8k_esc50_vggsound.json"
+            val_size: 2500
+            seed: 42
+            expect_n: 92586
+            # Clotho v2.1 (Zenodo 4783391) root for audio-text retrieval eval.
+            # src/eval.py --rt clotho_eval|clotho_val|clotho_dev reads this.
+            clotho_root: "data/clotho"
+
+    layer_selection:
+        best_only: true
+        last_only: false
+        seed: 42
+
+    training:
+        token_level: true
+        # Early stopping tuned for audio (see audio_txtfix.yaml): min_delta=1e-3 is the
+        # real fix vs the default 0 (noise-level drops kept resetting patience). patience
+        # 100 = safe margin over the 50-epoch cosine cycle; tighten (~60) for later seeds.
+        early_stopping: true
+        early_stopping_patience: 100
+        early_stopping_min_delta: 0.001
+        # NO init_text_anchors_from -> text anchors random-init + trained (= separate
+        # anchors, the aud_sep baseline).
+
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+            # ASP pooling temperature — kept at the general-domain 0.03 (paper §V-A).
+            # Measured on real WavCaps clips (docs/port_records/asp_temperature_audio_ko.md):
+            # token-anchor cosine has std 0.0365, so at tau_p=0.03 the attention already
+            # spreads over ~349 of 496 tokens (70%), and at 0.05 over ~436 (88%) -- i.e.
+            # effectively mean pooling, which is exactly what Table III shows ASP beating
+            # by +10.9pp on retrieval. Audio has 496 tokens vs 257 (image) / 197
+            # (pathology), so the SAME tau_p is flatter here, not sharper: the pathology
+            # 0.05 does not transfer. Do not raise this without re-measuring.
+            pool_temperature: 0.03
+            projector_dim: 0
+
+        # 4096 (paper §V-A) OOMs on a 45 GiB A40 for the audio side: PAL's CAP path
+        # materialises five (B, T, K) tensors and audio has T=496 tokens vs 257 (image),
+        # so at B=4096 that is 5 x 3.88 GiB. Measured peak 40.5 GiB vs 44.56 available
+        # -> short by 1.35 GiB, failing in pal.py forward at epoch 1.
+        # Gradient checkpointing does NOT help here (measured: identical 31.62 GiB peak,
+        # +46% step time) because the alignment layer is a single segment -- the
+        # recompute in backward re-materialises the same activations.
+        # 3072 = 3/4 of the paper value. Synthetic bench put the peak at 23.7 GiB, but
+        # the REAL run holds 35.9 GiB (9.8 GiB free on the 45 GiB card): the bench omits
+        # the fp16->fp32 staging of a gathered (B, 496, 768) slice out of the 63.9 GB
+        # mmap cache, the CLIP loss, and the val pass. Peak is reached in epoch 1 and
+        # does not grow after (every later batch is <= 3072; the ragged last batch and
+        # the 2,500-row val pass are smaller), so the footprint is stable.
+        # Per-epoch time is 76 s, NOT the 12.6 s the synthetic step time suggested --
+        # the gather + dtype conversion out of the mmap cache dominates, not the matmul.
+        # MUST match the bl_raw server -- in-batch negatives change the InfoNCE task.
+        batch_size: 3072
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
+    evaluation:
+        token_level_zero_shot: true
+        zero_shot_datasets: []
+        retrieval_datasets: []

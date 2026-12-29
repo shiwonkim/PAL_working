@@ -1,0 +1,88 @@
+defaults: !include ../../default.yaml
+
+# Stage 1 — aud_txtfix (spec §3.2). Add a BEATs audio encoder aligned to TEXT only,
+# reusing the bl_raw image–text checkpoint's FROZEN text anchors (A_T0, Qwen layer
+# 23). Audio takes the "image side" of the alignment (x_modality=audio); only the
+# audio anchors are learned. Tests whether audio↔image correspondence emerges with
+# no audio–image pairs (shared-anchor bridge). Base: vitl_qwen25/token_k512.yaml (bl_raw).
+overrides:
+    alignment:
+        llm_model_name: "Qwen/Qwen2.5-0.5B"
+        # Unused on the audio side (kept for exp-name / import-compat; get_lvm is
+        # never called when x_modality=audio).
+        lvm_model_name: "vit_large_patch14_dinov2.lvd142m"
+
+    features:
+        dataset: "wavcaps"            # cosmetic for audio; loaders come from features.audio
+        batch_size: 64                # feature-extraction batch
+        num_workers: 0
+        # Audio occupies the image slot, so the image-side pin (layer_img) selects the
+        # BEATs layer. layer_txt MUST be 23 — A_T0 are layer-23 anchors (aud_txtfix).
+        # TODO(decision-run): replace layer_img with the pinned BEATs layer from the
+        # aud_sep server's mutual-kNN run (BEATs layers vs Qwen-23). Placeholder below.
+        layer_img: 9                  # <-- BEATs (audio) layer, placeholder; pin from decision run
+        layer_txt: 23
+        pool_txt: "last"
+        # --- audio (BEATs) ---
+        x_modality: "audio"
+        aud_model_name: "BEATs_iter3"             # audio feature-cache name
+        aud_ckpt: "models_ckpt/beats/BEATs_iter3.pt"
+        clip_seconds: 10.0
+        pool_aud: "none"              # token-level (3D ASP); "mean" only matters for the decision run
+        audio:
+            captions_json: "data/wavcaps/json_files/AudioSet_SL/as_final.json"
+            audio_dir: "data/wavcaps/AudioSet_SL_flac"
+            blacklists:
+                - "data/wavcaps/json_files/blacklist/blacklist_exclude_test_ac.json"
+                - "data/wavcaps/json_files/blacklist/blacklist_exclude_ub8k_esc50_vggsound.json"
+            val_size: 2500
+            seed: 42
+            expect_n: 92586
+
+    layer_selection:
+        best_only: true
+        last_only: false
+        seed: 42                      # reproducible decision run (only used if layer_img unset)
+
+    training:
+        token_level: true
+        # Early stopping tuned for audio (default was patience 200 / min_delta 0,
+        # which let noise-level improvements keep resetting patience -> ran ~300
+        # epochs after convergence). min_delta=1e-3 is the real fix: only a val-loss
+        # drop >0.001 counts as progress, so plateaus accumulate the counter. patience
+        # 100 is a safe margin over the 50-epoch cosine cycle for this first run; tighten
+        # (~60) for later seeds once the logged val curve shows the convergence epoch.
+        early_stopping: true
+        early_stopping_patience: 100
+        early_stopping_min_delta: 0.001
+        # aud_txtfix: load bl_raw's alignment_text (A_T0 + any transform) and freeze
+        # the entire text side; the optimiser then trains only the audio anchors.
+        # Omit this key for aud_sep (3.1) -> random-init, trainable text anchors.
+        init_text_anchors_from: "results/alignment-Qwen_Qwen2.5_0.5B-vit_large_patch14_dinov2.lvd142m-qwen25_token_k512_seed42/(23, 23)_nan_seed42/checkpoints/checkpoint-epoch321.pth"
+
+        alignment_layer_name: "PALAlignmentLayer"
+        alignment_layer_kwargs:
+            num_anchors: 512
+            pool_temperature: 0.03
+            projector_dim: 0
+
+        batch_size: 4096
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+        visualize_original_embeddings: false
+        log_structural_preservation: false
+
+    evaluation:
+        # Audio eval (AudioCaps-text / Clotho / audio–image §4) is a separate stage
+        # (src/eval.py + eval routing, not wired yet). Training only trains + checkpoints.
+        token_level_zero_shot: true
+        zero_shot_datasets: []
+        retrieval_datasets: []

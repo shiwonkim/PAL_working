@@ -26,22 +26,23 @@ The image transform is a plain square resize with no crop (from
   ``python -m src.datasets.grounding_prep {refcoco,referit,vg}``. Images are COCO
   train2014 (refcoco), RefCLEF/SAIAPR (referit), or VG_100K (vg).
 
+Results are written to ``results/<run_id>/eval/grounding.csv`` (tidy-long), with
+run_id derived from the config + the checkpoint's seed.
+
 Usage:
     # Flickr30k Entities
     python -m src.evaluation.grounding \
         --config_path configs/pal/vitl_roberta/token_k512.yaml \
         --ckpt <checkpoint.pth> --method anchor_codebook --label pal \
-        --layer-img 23 --layer-txt 24 [--text-strategy raw] [--out_csv <path>]
+        --layer-img 23 --layer-txt 24 [--text-strategy raw]
 
     # RefCOCO/+/g  (or --dataset referit / --dataset vg; defaults per dataset)
     python -m src.evaluation.grounding --dataset refcoco \
         --config_path configs/pal/vitl_roberta/token_k512.yaml \
         --ckpt <checkpoint.pth> --method anchor_codebook --label pal \
-        --layer-img 23 --layer-txt 24 \
-        --out_csv scratch_eval/grounding_refcoco_pal.csv
+        --layer-img 23 --layer-txt 24
 """
 import argparse
-import csv
 import json
 import math
 import os
@@ -64,6 +65,7 @@ from src.evaluation.zero_shot_segmentation import (
     load_config,
 )
 from src.utils.checkpoint import load_alignment_layer
+from src.utils import run_io
 
 # [/EN#123/people A young boy]  ->  (entity_id="123", phrase="A young boy")
 _PHRASE_RE = re.compile(r"\[/EN#(\d+)/[^ \]]+((?:/[^ \]]+)*) ([^\]]+)\]")
@@ -342,7 +344,6 @@ def main():
     p.add_argument("--image-root", default=None,
                    help="images dir (default per --dataset; see JSONL_DATASET_DEFAULTS)")
     p.add_argument("--max-images", type=int, default=None)
-    p.add_argument("--out_csv", default=None)
     # Flickr30k Entities
     p.add_argument("--entities-root", default="data/flickr30k_entities")
     p.add_argument("--split-json",
@@ -363,6 +364,16 @@ def main():
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     cfg = load_config(args.config_path)
+
+    # Output contract: results/<run_id>/eval/grounding.csv (run_id from config +
+    # the checkpoint's seed), plus a grounding.log file sink.
+    _m = re.search(r"_seed(\d+)", str(args.ckpt))
+    seed = int(_m.group(1)) if _m else cfg.get("random_state", 42)
+    save_path = cfg["paths"]["save_path"]
+    run_id = run_io.derive_run_id(args.config_path, seed)
+    run_io.add_file_logger(save_path, run_id, "grounding")
+    out_csv = run_io.eval_dir(save_path, run_id) / "grounding.csv"
+    tidy_rows = []
 
     vision_model, image_transform, _ = build_vision_encoder(cfg, device)
     language_model, tokenizer = build_language_encoder(cfg, device)
@@ -388,19 +399,9 @@ def main():
             f"[{args.label or args.method}] pointing acc = {res['pointing_acc']:.4f} "
             f"({res['hits']}/{res['total']} phrases, {res['images']} images)"
         )
-        if args.out_csv:
-            out = Path(args.out_csv)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            write_header = not out.exists()
-            with open(out, "a", newline="") as f:
-                w = csv.writer(f)
-                if write_header:
-                    w.writerow(["label", "method", "text_strategy",
-                                "pointing_acc", "hits", "total", "images"])
-                w.writerow([args.label, args.method, args.text_strategy,
-                            f"{res['pointing_acc']:.4f}", res["hits"], res["total"],
-                            res["images"]])
-            logger.info(f"wrote {out}")
+        tidy_rows += run_io.rows_from_scores(
+            run_id, seed, "grounding", res, dataset="flickr30k"
+        )
     else:  # JSONL grounding sets: refcoco / referit / vg
         d = JSONL_DATASET_DEFAULTS[args.dataset]
         image_root = args.image_root or d["image_root"]
@@ -431,19 +432,13 @@ def main():
                     f"({res['hits']}/{res['total']} exprs, {res['images']} images)"
                 )
                 rows_out.append((variant, split, res))
-        if args.out_csv:
-            out = Path(args.out_csv)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            write_header = not out.exists()
-            with open(out, "a", newline="") as f:
-                w = csv.writer(f)
-                if write_header:
-                    w.writerow(["variant", "split", "pointing_acc",
-                                "hits", "total", "images"])
-                for variant, split, res in rows_out:
-                    w.writerow([variant, split, f"{res['pointing_acc']:.4f}",
-                                res["hits"], res["total"], res["images"]])
-            logger.info(f"wrote {out}")
+        for variant, split, res in rows_out:
+            tidy_rows += run_io.rows_from_scores(
+                run_id, seed, "grounding", res, dataset=f"{variant}_{split}"
+            )
+
+    run_io.write_eval_csv(out_csv, tidy_rows)
+    logger.info(f"[output] wrote {out_csv} ({len(tidy_rows)} rows)")
 
 
 if __name__ == "__main__":

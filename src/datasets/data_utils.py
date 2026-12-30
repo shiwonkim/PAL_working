@@ -732,6 +732,8 @@ def get_datasets(dataset, transform, root_dir: Union[str, Path] = "./data", **kw
         # Quilt selections). Reuses QuiltCaptionDataset (loads image_path/caption from
         # a pre-built selection verbatim). Layout: <data>/pathcap/images/*.jpg with the
         # selection's image_path a bare filename; selection_path is always supplied.
+        # Build the selection with ``python -m src.datasets.pathcap_selection``
+        # (PathCap has no split of its own); see docs/data_setup.md.
         pathcap_path = os.path.join(data_path, "pathcap")
         image_dir = os.path.join(pathcap_path, "images")
         selection = kwargs.pop("selection_path", None)

@@ -57,7 +57,25 @@ folder and the labels silently permute, so keep the codes below exactly.
 
 | Dataset | config name | Type | `data/` layout |
 |---|---|---|---|
-| **PathCap** (Sun et al., PathAsst) | `pathcap` | manual | `data/pathcap/images/*.jpg` (flat) + selection CSVs under `data/pathcap/selections/`, pointed at by `features.selection_path` (`{train: ..., val: ...}`). The CSV's `image_path` column is a **bare filename**; `caption` is the sub-caption. Loaded by `QuiltCaptionDataset`. |
+| **PathCap** (Sun et al., PathAsst) | `pathcap` | manual + prep | `data/pathcap/data.json` (223,169 entries) + `data/pathcap/images/*.jpg` (flat), then build the selection CSVs (below) into `data/pathcap/selections/`. `features.selection_path` (`{train: ..., val: ...}`) points at them. The CSV's `image_path` column is a **bare filename**; `caption` is the sub-caption. Loaded by `QuiltCaptionDataset`. |
+
+**Building the PathCap selection.** PathCap ships one flat `data.json` with no
+train/val split and no length filtering, so the split has to be defined here — this is
+the pathology counterpart of `data/COCO/karpathy_test_ids.json`, not a general pattern
+(COCO and Flickr30k bring their own splits, and `get_datasets` takes `selection_path`
+only for the `QuiltCaptionDataset`-backed sets). The defaults reproduce the paper's
+Appendix E.1 chain:
+
+```bash
+python -m src.datasets.pathcap_selection --out-dir data/pathcap/selections
+# 223,169 entries -> 1,351 captions over 128 tokens dropped -> 221,818
+#                 -> seed 42 -> train 220,318 / val 1,500
+python -m src.datasets.pathcap_selection --verify data/pathcap/selections   # byte-exact check
+```
+
+The `le128` in the filename is the caption-length filter (counted **with** special
+tokens under the text backbone's tokenizer, so token-level training never truncates)
+and `seed42` is the held-out split; change either and the filename changes with it.
 
 ### Zero-shot classification eval
 

@@ -2105,6 +2105,10 @@ class AlignmentTrainer(Trainer):
                 sample_by_sample_embedding=self.config["evaluation"][
                     "sample_by_sample_embedding"
                 ],
+                # skip the per-class renormalisation when the synonyms are
+                # pooled below, so the rule matches CONCH's (see the
+                # build_zero_shot_classifier docstring)
+                renormalize_per_class=not _use_syn,
                 token_level=token_level_zero_shot,
             )
             if _use_syn:

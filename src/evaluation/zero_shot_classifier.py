@@ -45,8 +45,31 @@ def build_zero_shot_classifier(
     save_path: Optional[Path] = None,
     sample_by_sample_embedding: bool = False,
     token_level: bool = False,
+    renormalize_per_class: bool = True,
 ):
     """Build per-class text anchors for zero-shot eval.
+
+    ``renormalize_per_class=False`` skips ONLY the final unit-normalisation of
+    the template average, leaving rows that still have to be pooled and
+    normalised by the caller. It exists for synonym ensembling. With synonyms
+    the caller passes every synonym as its own "classname" and then averages the
+    synonyms of a class, so the default would renormalise twice:
+
+        ours (wrong)  normalize( mean_s normalize( mean_t normalize(e) ) )
+        CONCH         normalize( mean_{s,t}          normalize(e) )
+
+    CONCH's released code (conch/downstream/zeroshot_path.py::zero_shot_classifier)
+    normalises every prompt, then ``mean(dim=(0, 1))`` over synonyms AND
+    templates together, then normalises once -- and open_clip's
+    build_zero_shot_classifier does the same thing with a single classname per
+    class. The intermediate normalisation we used to apply divides each
+    synonym's template-mean by its norm, which silently up-weights synonyms
+    whose templates DISAGREE (a short mean vector), a reweighting nobody
+    intends. Since every synonym here gets the same 22 templates,
+    mean_s(mean_t) == mean_{s,t}, so dropping that one normalisation makes the
+    caller's "average the synonyms, then normalise" exactly CONCH's rule.
+    The no-synonym path is untouched: one "synonym" per class means the caller
+    normalises the same vector the default would have.
 
     When ``token_level=True``:
       * pooling is forced to ``"none"`` so we keep ``(BS, T, D)`` per layer,
@@ -191,7 +214,8 @@ def build_zero_shot_classifier(
         # average and norm again
         class_embeddings = safe_normalize(class_embeddings, p=2, dim=-1)
         class_embeddings = class_embeddings.mean(dim=1)
-        class_embeddings = safe_normalize(class_embeddings, p=2, dim=-1)
+        if renormalize_per_class:
+            class_embeddings = safe_normalize(class_embeddings, p=2, dim=-1)
         zeroshot_weights.append(class_embeddings.cpu())
     zeroshot_weights = torch.concat(zeroshot_weights, dim=0).cpu()
     # make sure that we have the correct dimensions

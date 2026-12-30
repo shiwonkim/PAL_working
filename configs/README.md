@@ -2,9 +2,10 @@
 
 This directory ships **one runnable config per method at the default encoder pair**
 (DINOv2 ViT-L/14 + RoBERTa-Large), which together reproduce the main comparison in
-the paper (Tables I–II). Every other experiment — the other encoder pairs, the
-ablations, and the pathology setup — is reproduced by **editing one of these base
-configs** as documented in the tables below. The alignment-layer implementations for
+the paper (Tables I–II), plus the same five methods at the pathology encoder pair
+(UNI + PubMedBERT on PathCap) for Table V. Every other experiment — the other encoder
+pairs and the ablations — is reproduced by **editing one of these base configs** as
+documented in the tables below. The alignment-layer implementations for
 every method remain in `src/models/alignment/`, so the reproduction edits only change
 config fields, never code.
 
@@ -40,6 +41,10 @@ are written to per-seed directories, so runs never overwrite each other).
 | `asif/vitl_roberta/fixed_asp_trick.yaml` | ASIF fixed anchors [9] | ablation baseline (Table III / App B.1) |
 | `attn_pool/vitl_roberta/attn_pool_d512_token.yaml` | Learned-query MHA | ablation baseline (Table III) |
 | `pal/uni_pubmedbert/token_k512_pathcap.yaml` | **ReLATE** (ours) | pathology application (Table V / App E) |
+| `mlp/uni_pubmedbert/mlp_d512_struct_pathcap.yaml` | STRUCTURE [14] | pathology baseline (Table V) |
+| `sail/uni_pubmedbert/sail_star_concat_pathcap.yaml` | SAIL [13] | pathology baseline (Table V) |
+| `fa/uni_pubmedbert/fa_d512_pathcap.yaml` | FreezeAlign [12] | pathology baseline (Table V) |
+| `csa/uni_pubmedbert/csa_d512_pathcap.yaml` | CSA [10] | pathology baseline (Table V) |
 
 ## Shared skeleton
 
@@ -55,10 +60,10 @@ To run a different method at the default encoder, change `training.alignment_lay
 
 | method | `alignment_layer_name` | `alignment_layer_kwargs` | extra overrides |
 |---|---|---|---|
-| ReLATE      | `PALAlignmentLayer`    | `num_anchors: 512, pool_temperature: 0.03, projector_dim: 0` | `features.token_level: true` |
+| ReLATE      | `PALAlignmentLayer`    | `num_anchors: 512, pool_temperature: 0.03, projector_dim: 0` | `training.token_level: true`, `evaluation.token_level_zero_shot: true` |
 | STRUCTURE   | `ResLowRankHead`       | `dim_alignment: 512, rank: 64, dropout_p: 0.1, gate_init: 0.0` | `features.pool_img: cls`, `features.pool_txt: avg`, `training.clip_loss.structure_lambda: 10.0` |
-| SAIL        | `SAILAlignmentLayer`   | `dim_alignment: 512, width_factor: 8, concat_cls_patch: true` | `features.token_level: true` |
-| FreezeAlign | `FAAlignmentLayer`     | `embed_dim: 512, dropout: 0.1` | `features.token_level: true` |
+| SAIL        | `SAILAlignmentLayer`   | `dim_alignment: 512, width_factor: 8, concat_cls_patch: true` | `training.token_level: true`, `evaluation.token_level_zero_shot: true` |
+| FreezeAlign | `FAAlignmentLayer`     | `embed_dim: 512, dropout: 0.1` | `training.token_level: true`, `evaluation.token_level_zero_shot: true` |
 | CSA         | — (training-free)      | — | `training.cca: true` (CCA, 512 canonical dims; no gradient training) |
 
 ## Encoder axis (Fig. 6 / App. D, Tables A5–A8)
@@ -89,6 +94,10 @@ All ReLATE ablations use the default ViT-L/RoBERTa-L pair; brackets mark the def
 | 110K alignment set         | `features.dataset`                        | **[coco]** → `coco2017` (113,880 pairs) | App. C / Table A4 |
 | Data scale (1K–50K)        | `training.n_random_subsample_train`       | 1000, 2000, 5000, 10000, 20000, 50000 (**[full]** = unset) | Fig. 5 / App. C.2 |
 
+`token_level` is read from **`training.token_level`** (`src/features/feature_spec.py:85`,
+`src/training/trainers/alignment_trainer.py:121`); `features.token_level` is read by
+nothing, so setting it there silently trains the CLS path instead.
+
 ## Anchor-formulation ablation (Table III / App. B.1, Table A2)
 
 Fixed (ASIF-based) anchors reuse `PALAlignmentLayer` with `fix_anchors: true`: the
@@ -110,8 +119,18 @@ The learned-query MHA baseline (Table III, top row) is a distinct layer:
 `pal/uni_pubmedbert/token_k512_pathcap.yaml` aligns frozen **UNI** (`hf-hub:MahmoodLab/UNI`,
 block 23) and **PubMedBERT** (`microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext`,
 layer 12) on **PathCap** (220,318 train / 1,500 val pairs), with `pool_temperature: 0.05`
-and `τ = 0.05`. Pathology baselines (CSA / STRUCTURE / SAIL / FreezeAlign on the same
-encoders and data) use the method axis above with the UNI + PubMedBERT encoder fields.
+and `τ = 0.05`. The four pathology baselines (CSA / STRUCTURE / SAIL / FreezeAlign) ship
+as sibling configs under `<method>/uni_pubmedbert/`: each is its `vitl_roberta`
+counterpart with the encoders, dataset/selection and layer pair swapped and nothing
+else, so the five differ only in the alignment layer.
+
+All five declare the paper's five benchmarks in `evaluation.zero_shot_datasets`
+(CRC-100K, SICAP, LC25000-lung/-colon, LC25000 5-way), but `src/eval.py` takes the
+list from `--zs` (`ZS=` for `run_pipeline.sh`), so narrow it there per run. Build the
+PathCap selection first with `python -m src.datasets.pathcap_selection`; the eval
+trees are laid out in `docs/data_setup.md`. Quadratic-weighted kappa
+(`top1_kappa_quadratic`, Table A9) is computed for every benchmark but is only
+meaningful for SICAP, whose labels are ordinal.
 
 ## Other directories
 

@@ -51,7 +51,12 @@ overrides:
 
     evaluation:
         token_level_zero_shot: true
+        # The paper's five pathology benchmarks. src/eval.py takes its list from
+        # --zs (ZS= for run_pipeline.sh), so this declares the recipe's scope.
         zero_shot_datasets:
             - "crc100k"
             - "sicap"
+            - "lc25000_lung"
+            - "lc25000_colon"
+            - "lc25000"
         retrieval_datasets: []

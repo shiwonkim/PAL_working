@@ -1,0 +1,56 @@
+defaults: !include ../../default.yaml
+
+overrides:
+    # CSA (closed-form CCA) sim_dim=512 on PathCap: frozen UNI + PubMedBERT.
+    # Pathology counterpart of csa/vitl_roberta/csa_d512.yaml.
+    #
+    # Training-free: the CCA solution is closed-form (cca_zoo, CPU), so one seed
+    # is the whole story -- multi-seed would repeat the same linear algebra.
+    # CSATrainer.fit() still writes a checkpoint (CSAAlignmentLayer.from_fitted
+    # stores the per-view affine as buffers), so CSA is evaluated by src/eval.py
+    # exactly like every other method.
+    #
+    # Pooled, not token: CSA consumes 2D features, so it reads the pooled caches
+    # (pool_img cls / pool_txt avg, the defaults) like the STRUCTURE baseline.
+    alignment:
+        llm_model_name: "microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext"
+        lvm_model_name: "hf-hub:MahmoodLab/UNI"
+
+    features:
+        dataset: "pathcap"
+        # Built by `python -m src.datasets.pathcap_selection` (see
+        # docs/data_setup.md): train 220,318 / val 1,500, captions <=128 tokens.
+        selection_path:
+            train: "/home/shiwon/STRUCTURE/data/pathcap/selections/pathcap_train_le128_seed42.csv"
+            val: "/home/shiwon/STRUCTURE/data/pathcap/selections/pathcap_val_le128_seed42.csv"
+        batch_size: 64
+        num_workers: 0
+        # Same pinned pair as PAL / STRUCTURE / SAIL / FA on PathCap. Pinning it
+        # keeps CSA from being the one baseline measured on a different layer
+        # pair, which would confound the table it is a baseline for.
+        layer_img: 23    # UNI ViT-L last block (0..23)
+        layer_txt: 12    # PubMedBERT-base last hidden (0..12)
+
+    training:
+        batch_size: 4096
+
+        cca: true
+        cca_kwargs:
+            sim_dim: 512
+            equal_weights: False
+            use_reg: False
+
+    layer_selection:
+        best_only: true
+        last_only: false
+
+    evaluation:
+        # The paper's five pathology benchmarks. src/eval.py takes its list from
+        # --zs (ZS= for run_pipeline.sh), so this declares the recipe's scope.
+        zero_shot_datasets:
+            - "crc100k"
+            - "sicap"
+            - "lc25000_lung"
+            - "lc25000_colon"
+            - "lc25000"
+        retrieval_datasets: []

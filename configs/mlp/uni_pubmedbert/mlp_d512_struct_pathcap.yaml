@@ -1,0 +1,63 @@
+defaults: !include ../../default.yaml
+
+overrides:
+    # STRUCTURE (ResLowRankHead d_align=512 + STRUCTURE reg) on PathCap:
+    # frozen UNI + PubMedBERT, pooled. Pathology counterpart of
+    # mlp/vitl_roberta/mlp_d512_struct.yaml -- only the backbones, the
+    # dataset/selection, the layer pair and the benchmarks differ.
+    alignment:
+        llm_model_name: "microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext"
+        lvm_model_name: "hf-hub:MahmoodLab/UNI"
+
+    features:
+        dataset: "pathcap"
+        # Built by `python -m src.datasets.pathcap_selection` (see
+        # docs/data_setup.md): train 220,318 / val 1,500, captions <=128 tokens.
+        selection_path:
+            train: "/home/shiwon/STRUCTURE/data/pathcap/selections/pathcap_train_le128_seed42.csv"
+            val: "/home/shiwon/STRUCTURE/data/pathcap/selections/pathcap_val_le128_seed42.csv"
+        batch_size: 64
+        num_workers: 0
+        # Pin the layer pair (PathCap UNI -> (23, 12)) to match PAL, skipping
+        # mutual-kNN layer selection. With pool cls/avg the CLS / masked-mean
+        # views are derived from the existing (N, T, D) token caches
+        # (unified-cache fast path), so no multi-layer extraction is needed.
+        pool_img: "cls"
+        pool_txt: "avg"
+        layer_img: 23    # UNI ViT-L last block (0..23)
+        layer_txt: 12    # PubMedBERT-base last hidden (0..12)
+
+    training:
+        alignment_layer_name: "ResLowRankHead"
+        alignment_layer_kwargs:
+            dim_alignment: 512
+            rank: 64
+            dropout_p: 0.1
+            gate_init: 0.0
+
+        batch_size: 4096
+
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 10.0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+    layer_selection:
+        best_only: true
+        last_only: false
+
+    evaluation:
+        # The paper's five pathology benchmarks. src/eval.py takes its list from
+        # --zs (ZS= for run_pipeline.sh), so this declares the recipe's scope.
+        zero_shot_datasets:
+            - "crc100k"
+            - "sicap"
+            - "lc25000_lung"
+            - "lc25000_colon"
+            - "lc25000"
+        retrieval_datasets: []

@@ -1,0 +1,60 @@
+defaults: !include ../../default.yaml
+
+overrides:
+    # SAIL token-level with concat_cls_patch on PathCap: frozen UNI (ViT-L/16)
+    # + PubMedBERT. Pathology counterpart of
+    # sail/vitl_roberta/sail_star_concat.yaml.
+    alignment:
+        llm_model_name: "microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext"
+        lvm_model_name: "hf-hub:MahmoodLab/UNI"
+
+    features:
+        dataset: "pathcap"
+        # Built by `python -m src.datasets.pathcap_selection` (see
+        # docs/data_setup.md): train 220,318 / val 1,500, captions <=128 tokens.
+        selection_path:
+            train: "/home/shiwon/STRUCTURE/data/pathcap/selections/pathcap_train_le128_seed42.csv"
+            val: "/home/shiwon/STRUCTURE/data/pathcap/selections/pathcap_val_le128_seed42.csv"
+        batch_size: 64
+        num_workers: 0
+        # Pin the selected layer pair (PathCap UNI -> (23, 12)), skipping
+        # mutual-kNN layer selection. token_level (below) decides token-vs-CLS.
+        layer_img: 23    # UNI ViT-L last block (0..23)
+        layer_txt: 12    # PubMedBERT-base last hidden (0..12)
+
+    layer_selection:
+        best_only: true
+        last_only: false
+
+    training:
+        token_level: true
+
+        alignment_layer_name: "SAILAlignmentLayer"
+        alignment_layer_kwargs:
+            dim_alignment: 512
+            width_factor: 8
+            concat_cls_patch: true
+
+        batch_size: 4096
+
+        clip_loss_name: "CLIPLoss"
+        clip_loss:
+            temperature: 0.05
+            normalize_latents: true
+            warmup_steps: 1000
+            structure_lambda: 0
+            structure_levels: 1
+            structure_margin: 0.0
+            structure_weighting: "none"
+
+    evaluation:
+        token_level_zero_shot: true
+        # The paper's five pathology benchmarks. src/eval.py takes its list from
+        # --zs (ZS= for run_pipeline.sh), so this declares the recipe's scope.
+        zero_shot_datasets:
+            - "crc100k"
+            - "sicap"
+            - "lc25000_lung"
+            - "lc25000_colon"
+            - "lc25000"
+        retrieval_datasets: []

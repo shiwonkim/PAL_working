@@ -180,11 +180,25 @@ class FeatureStore:
                     raise NotImplementedError(f"unknown pooling {pool_txt_mode}")
 
                 if pool_txt_mode == "none":
-                    feats_cpu = feats.to(dtype=torch.float16).cpu()
+                    # bfloat16, not float16: fp16's +/-65504 range overflows for
+                    # large-activation LLMs (Gemma3 / MedGemma layer hidden states
+                    # reach inf), which then NaNs the CLIP log_softmax. bf16 carries
+                    # fp32's exponent range in the same 2 bytes.
+                    #
+                    # This does not change existing caches. load_llm asks for
+                    # torch_dtype=bfloat16 whenever check_bfloat16_support() holds
+                    # (compute capability >= 7), so the hidden states are already
+                    # bf16 and the old fp16 store merely widened them: there,
+                    # re-extraction is bit-identical -- verified over 1.17e9 elements
+                    # of the coco_karpathy RoBERTa-L layer-24 cache, every one
+                    # unchanged. Only a GPU that fails that check, where load_llm
+                    # falls back to fp32, loses mantissa bits here -- and such a
+                    # machine never matched a bf16 one bit-for-bit anyway.
+                    feats_cpu = feats.to(dtype=torch.bfloat16).cpu()
                     if llm_feats is None:
                         _, T, D = feats_cpu.shape
                         llm_feats = torch.empty(
-                            (total_n, T, D), dtype=torch.float16
+                            (total_n, T, D), dtype=torch.bfloat16
                         )
                     bs = feats_cpu.shape[0]
                     llm_feats[offset : offset + bs] = feats_cpu

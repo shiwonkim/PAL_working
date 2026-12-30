@@ -2386,6 +2386,38 @@ DATASETS_TO_CLASSES = {
         "lymph node",
         "lymph node containing metastatic tumor tissue",
     ],
+    # LC25000 lung (Borkowski et al. 2019), 3 classes. Order MUST match
+    # torchvision ImageFolder's alphabetical ordering of the folder codes
+    # aca, n, scc. Class names are CONCH's official NSCLC prompt names for the
+    # two carcinomas (prompts/nsclc_prompts_all_per_class.json).
+    "lc25000_lung": [
+        "lung adenocarcinoma",
+        "benign lung tissue",
+        "lung squamous cell carcinoma",
+    ],
+    # LC25000 colon, 2 classes; folder codes aca, n. Names follow CONCH's
+    # official CRC100K prompts (TUM / NORM entries).
+    "lc25000_colon": [
+        "colorectal adenocarcinoma",
+        "normal colon mucosa",
+    ],
+    # LC25000 with all five classes in ONE label space -- the dataset's native
+    # framing, and the one MUSK's benchmark entry uses ("25,000 images split
+    # into lung and colon cancer subsets, with 5 classes in total"; used there
+    # for few-shot / linear probe, not zero-shot). Reported ALONGSIDE the
+    # per-organ splits, not instead of them: the zero-shot line (Quilt-1M,
+    # Patho-R1) splits by organ, so only lc25000_lung / lc25000_colon are
+    # comparable to published zero-shot numbers.
+    # Order MUST match ImageFolder's alphabetical ordering of lc25000/all5
+    # (colon_aca < colon_n < lung_aca < lung_n < lung_scc), which is exactly
+    # lc25000_colon's list followed by lc25000_lung's -- no new class wording.
+    "lc25000": [
+        "colorectal adenocarcinoma",
+        "normal colon mucosa",
+        "lung adenocarcinoma",
+        "benign lung tissue",
+        "lung squamous cell carcinoma",
+    ],
     # NCT-CRC-HE (colorectal H&E, 9 tissue classes). Order MUST match
     # torchvision ImageFolder's alphabetical class ordering of the folder codes
     # ADI, BACK, DEB, LYM, MUC, MUS, NORM, STR, TUM (Kather et al. 2019). Class
@@ -2400,6 +2432,15 @@ DATASETS_TO_CLASSES = {
         "normal colon mucosa",
         "cancer-associated stroma",
         "colorectal adenocarcinoma epithelium",
+    ],
+    # SICAPv2 prostate Gleason grading (Silva-Rodriguez et al. 2020), 4 classes.
+    # Order MUST match the folder sort benign < g3 < g4 < g5, which is also the
+    # ORDINAL grade order -- top1_kappa_quadratic relies on that.
+    "sicap": [
+        "benign prostate glands",
+        "prostatic adenocarcinoma, Gleason pattern 3",
+        "prostatic adenocarcinoma, Gleason pattern 4",
+        "prostatic adenocarcinoma, Gleason pattern 5",
     ],
     "ucf101": [
         "Apply Eye Makeup",
@@ -4441,7 +4482,11 @@ DATASETS_TO_TEMPLATES: Dict[str, Sequence[str]] = {
         "this is a photo of {}",
     ],
     # Pathology zero-shot: CONCH's official 22-template ensemble (see above).
+    "lc25000_lung": _HISTO_TEMPLATES_22,
+    "lc25000_colon": _HISTO_TEMPLATES_22,
+    "lc25000": _HISTO_TEMPLATES_22,
     "crc100k": _HISTO_TEMPLATES_22,
+    "sicap": _HISTO_TEMPLATES_22,
     "ucf101": [
         "a photo of a person {}.",
         "a video of a person {}.",
@@ -4623,6 +4668,30 @@ DATASETS_TO_TEMPLATES: Dict[str, Sequence[str]] = {
 # List order MUST match DATASETS_TO_CLASSES (i.e. torchvision ImageFolder order).
 # CRC100K synonyms are CONCH's official set (prompts/crc100k_prompts_all_per_class.json).
 DATASETS_TO_SYNONYMS: Dict[str, Sequence[Sequence[str]]] = {
+    # LC25000 lung: carcinoma synonyms are CONCH's OFFICIAL NSCLC set
+    # (prompts/nsclc_prompts_all_per_class.json, LUAD / LUSC); the benign row
+    # mirrors their phrasing for uninvolved tissue.
+    "lc25000_lung": [
+        ["lung adenocarcinoma", "adenocarcinoma", "adenocarcinoma of the lung", "LUAD"],
+        ["benign lung tissue", "normal lung tissue", "uninvolved lung parenchyma", "non-neoplastic lung tissue"],
+        ["lung squamous cell carcinoma", "squamous cell carcinoma", "squamous cell carcinoma of the lung", "LUSC"],
+    ],
+    # LC25000 colon: both rows are CONCH's OFFICIAL CRC100K synonyms
+    # (TUM and NORM entries of prompts/crc100k_prompts_all_per_class.json).
+    "lc25000_colon": [
+        ["colorectal adenocarcinoma epithelium", "colorectal adenocarcinoma", "tumor", "adenocarcinoma", "malignant epithelium"],
+        ["normal colon mucosa", "uninvolved colon mucosa", "normal colonic mucosa", "benign epithelium"],
+    ],
+    # LC25000 5-way: lc25000_colon's rows followed by lc25000_lung's, verbatim.
+    # No wording is introduced here, so the provenance is exactly the union of
+    # the two splits (4 of 5 rows CONCH-official, the benign-lung row ours).
+    "lc25000": [
+        ["colorectal adenocarcinoma epithelium", "colorectal adenocarcinoma", "tumor", "adenocarcinoma", "malignant epithelium"],
+        ["normal colon mucosa", "uninvolved colon mucosa", "normal colonic mucosa", "benign epithelium"],
+        ["lung adenocarcinoma", "adenocarcinoma", "adenocarcinoma of the lung", "LUAD"],
+        ["benign lung tissue", "normal lung tissue", "uninvolved lung parenchyma", "non-neoplastic lung tissue"],
+        ["lung squamous cell carcinoma", "squamous cell carcinoma", "squamous cell carcinoma of the lung", "LUSC"],
+    ],
     "crc100k": [
         ["adipose", "adipose tissue", "adipocytes", "fat", "fat cells"],
         ["background", "penmarking", "empty space", "background artifacts"],
@@ -4633,5 +4702,11 @@ DATASETS_TO_SYNONYMS: Dict[str, Sequence[Sequence[str]]] = {
         ["normal colon mucosa", "uninvolved colon mucosa", "normal colonic mucosa", "benign epithelium"],
         ["cancer-associated stroma", "tumor-associated stroma", "stromal cells", "stromal tissue", "stroma"],
         ["colorectal adenocarcinoma epithelium", "colorectal adenocarcinoma", "tumor", "adenocarcinoma", "malignant epithelium"],
+    ],
+    "sicap": [
+        ["benign", "benign prostate glands", "non-cancerous prostate tissue", "benign glands", "normal prostate tissue"],
+        ["Gleason grade 3", "prostate cancer Gleason pattern 3", "prostatic adenocarcinoma Gleason grade 3", "well-formed cancerous glands", "Gleason pattern 3"],
+        ["Gleason grade 4", "prostate cancer Gleason pattern 4", "prostatic adenocarcinoma Gleason grade 4", "fused and cribriform cancerous glands", "Gleason pattern 4"],
+        ["Gleason grade 5", "prostate cancer Gleason pattern 5", "prostatic adenocarcinoma Gleason grade 5", "poorly differentiated prostate carcinoma", "Gleason pattern 5"],
     ],
 }

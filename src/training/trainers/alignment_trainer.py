@@ -2183,6 +2183,20 @@ class AlignmentTrainer(Trainer):
                     average="weighted",
                     **metrics_kwargs,
                 ),
+                # Quadratic-weighted Cohen's kappa: the metric CONCH reports for
+                # SICAP, and the one SICAPv2's own paper uses, because Gleason
+                # grade is ORDINAL -- calling a G5 tile benign should cost more
+                # than calling it G4, which neither accuracy nor F1 expresses.
+                # It is only meaningful where the label index order is the grade
+                # order; for SICAP it is (0 benign, 1 G3, 2 G4, 3 G5, matching
+                # the folder sort). On the nominal benchmarks (CRC-100K tissue
+                # types, LC25000 organs) it is computed but must not be
+                # reported, since "distance" between classes there has no
+                # meaning.
+                "top1_kappa_quadratic": torchmetrics.classification.CohenKappa(
+                    weights="quadratic",
+                    **metrics_kwargs,
+                ),
                 "top1_f1_per_class": torchmetrics.classification.F1Score(
                     top_k=1,
                     average="none",

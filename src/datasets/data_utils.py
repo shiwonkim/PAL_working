@@ -491,6 +491,27 @@ def get_datasets(dataset, transform, root_dir: Union[str, Path] = "./data", **kw
         except (FileNotFoundError, RuntimeError):
             train_dataset = val_dataset
 
+    elif dataset in ("lc25000_lung", "lc25000_colon", "lc25000"):
+        # LC25000 (Borkowski et al. 2019): 25k lung+colon H&E patches, eval-only
+        # (no train split). Quilt-1M and Patho-R1 use it as a zero-shot benchmark
+        # SPLIT BY ORGAN -- hence the two per-organ keys, which are the ones
+        # comparable to published zero-shot numbers. ``lc25000`` is the combined
+        # 5-way task (the dataset's native framing, and MUSK's benchmark entry).
+        #
+        # Layout: an ImageFolder tree split by organ, with folder codes chosen so
+        # ImageFolder's alphabetical ordering matches DATASETS_TO_CLASSES
+        # (lung = aca < n < scc, colon = aca < n). The 5-way task is served by an
+        # ``all5`` tree of directory symlinks into the per-organ folders, so no
+        # image is duplicated; ImageFolder follows them (make_dataset walks with
+        # followlinks=True), and the link names colon_aca < colon_n < lung_aca <
+        # lung_n < lung_scc sort to lc25000_colon's labels followed by
+        # lc25000_lung's -- exactly DATASETS_TO_CLASSES["lc25000"].
+        # See docs/data_setup.md for how to build the tree from the HF release.
+        organ = dataset.split("_")[1] if "_" in dataset else "all5"
+        lc_root = os.path.join(data_path, "lc25000", organ)
+        val_dataset = dsets.ImageFolder(root=lc_root, transform=transform)
+        train_dataset = val_dataset
+
     elif dataset == "crc100k":
         # NCT-CRC-HE colorectal H&E tissue-classification benchmark (Kather 2019).
         #   train = NCT-CRC-HE-100K (100k patches), eval = CRC-VAL-HE-7K (7180).
@@ -501,6 +522,22 @@ def get_datasets(dataset, transform, root_dir: Union[str, Path] = "./data", **kw
             root=os.path.join(crc_path, "CRC-VAL-HE-7K"), transform=transform
         )
         train_root = os.path.join(crc_path, "NCT-CRC-HE-100K")
+        if os.path.isdir(train_root):
+            train_dataset = dsets.ImageFolder(root=train_root, transform=transform)
+        else:
+            train_dataset = val_dataset
+
+    elif dataset == "sicap":
+        # SICAPv2 prostate H&E Gleason grading (Silva-Rodriguez et al. 2020).
+        # The official test-partition patches are sorted into ImageFolder
+        # subfolders benign/g3/g4/g5, whose alphabetical order matches
+        # DATASETS_TO_CLASSES["sicap"]; zero-shot classifies the test split.
+        # See docs/data_setup.md for the layout.
+        sicap_path = os.path.join(data_path, "sicap")
+        val_dataset = dsets.ImageFolder(
+            root=os.path.join(sicap_path, "eval"), transform=transform
+        )
+        train_root = os.path.join(sicap_path, "train")
         if os.path.isdir(train_root):
             train_dataset = dsets.ImageFolder(root=train_root, transform=transform)
         else:

@@ -45,6 +45,56 @@ diverge, the code wins.
 
 ---
 
+## Pathology benchmark datasets (PathCap training + zero-shot)
+
+The pathology track (`configs/pal/uni_pubmedbert/token_k512_pathcap.yaml`) trains on
+PathCap and evaluates zero-shot on five benchmarks. All five are **ImageFolder trees**
+whose subfolder names are chosen so torchvision's alphabetical class ordering matches
+`DATASETS_TO_CLASSES[<name>]` in `src/evaluation/zero_shot_metadata.py` — rename a
+folder and the labels silently permute, so keep the codes below exactly.
+
+### Training data (image–caption)
+
+| Dataset | config name | Type | `data/` layout |
+|---|---|---|---|
+| **PathCap** (Sun et al., PathAsst) | `pathcap` | manual | `data/pathcap/images/*.jpg` (flat) + selection CSVs under `data/pathcap/selections/`, pointed at by `features.selection_path` (`{train: ..., val: ...}`). The CSV's `image_path` column is a **bare filename**; `caption` is the sub-caption. Loaded by `QuiltCaptionDataset`. |
+
+### Zero-shot classification eval
+
+| Dataset | config name | Classes | `data/` layout / source |
+|---|---|---|---|
+| **NCT-CRC-HE** | `crc100k` | 9 | [Zenodo 1214456](https://zenodo.org/records/1214456) → `data/crc100k/CRC-VAL-HE-7K/<CODE>/` (7,180 eval patches; `ADI BACK DEB LYM MUC MUS NORM STR TUM`). Optional train pool `data/crc100k/NCT-CRC-HE-100K/<CODE>/`; absent → eval is reused. |
+| **SICAPv2** | `sicap` | 4 | [Mendeley Data 9xxm58dvs3](https://data.mendeley.com/datasets/9xxm58dvs3) → `data/sicap/eval/{benign,g3,g4,g5}/`. Build it from the official **test** partition: `SICAPv2/partition/Test/Test.xlsx` has one-hot columns `NC G3 G4 G5` over 2,122 rows (644 / 393 / 853 / 232) naming files in `SICAPv2/images/`; copy or link each into the matching folder (`NC`→`benign`). The `G4C` (cribriform) column is a G4 sub-type, not a 5th class — ignore it. Optional `data/sicap/train/` from `Train.xlsx` the same way. |
+| **LC25000 — lung** | `lc25000_lung` | 3 | `data/lc25000/lung/{aca,n,scc}/` (15,000) |
+| **LC25000 — colon** | `lc25000_colon` | 2 | `data/lc25000/colon/{aca,n}/` (10,000) |
+| **LC25000 — 5-way** | `lc25000` | 5 | `data/lc25000/all5/` holding five **directory symlinks** into the two trees above, so no image is duplicated: `colon_aca → ../colon/aca`, `colon_n → ../colon/n`, `lung_aca → ../lung/aca`, `lung_n → ../lung/n`, `lung_scc → ../lung/scc` (25,000). The link names sort to `lc25000_colon`'s labels followed by `lc25000_lung`'s, which is exactly `DATASETS_TO_CLASSES["lc25000"]`. |
+
+**Building the LC25000 trees.** The HF release ships parquet, not images:
+
+```bash
+HF_HUB_DISABLE_XET=1 huggingface-cli download 1aurent/LC25000 \
+    --repo-type dataset --local-dir data/lc25000
+```
+
+Then unpack `data/lc25000/data/*.parquet` into the ImageFolder tree, writing each row
+to `data/lc25000/<ORGAN>/<CODE>/`, where `ORGAN` comes from the `organ` column
+(`0 → lung`, `1 → colon`) and `CODE` from `label` (`0 → n` benign, `1 → aca`
+adenocarcinoma, `2 → scc` squamous cell carcinoma; the images are in the `image`
+column as JPEG bytes). Colon has no `scc`, so that folder ends up empty — remove it,
+or ImageFolder will count a phantom 3rd class. Finally create the `all5/` symlinks.
+
+### Prompts and metrics
+
+- All five use CONCH's official **22 histopathology templates**
+  (`_HISTO_TEMPLATES_22`); per-class **synonym** ensembling is opt-in via
+  `evaluation.use_synonyms` (see `configs/default.yaml`) and is defined for all five
+  in `DATASETS_TO_SYNONYMS`.
+- `top1_kappa_quadratic` (quadratic-weighted Cohen's kappa) is computed for every
+  zero-shot dataset but is **only meaningful for SICAP**, whose label index order is
+  the ordinal Gleason order. Do not report it on the nominal benchmarks.
+
+---
+
 ## Other datasets supported by `get_datasets` (not in the core paper benchmark)
 
 `get_datasets` also dispatches these (available if you want them; same

@@ -3,7 +3,7 @@ CRC100K: CONCH's official prompts (crc100k_prompts_all_per_class.json) --
   per-class synonyms x 22 templates, prototype = mean over all.
 SICAP: same 22 templates + CONCH-style Gleason synonyms (no official file).
 Same ensemble applied to every model (dataset-specific, model-agnostic)."""
-import json, sys, numpy as np, torch, h5py
+import json, os, sys, numpy as np, torch, h5py
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
 from torchvision.datasets import ImageFolder
@@ -12,10 +12,11 @@ dev = "cuda"
 CRC = "/home/shiwon/STRUCTURE/data/crc100k/CRC-VAL-HE-7K"
 SIC = "/home/shiwon/STRUCTURE/data/sicap/eval"
 
-crc = json.load(open("/home/shiwon/conch_crc100k_prompts.json"))["0"]
+PROMPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
+crc = json.load(open(os.path.join(PROMPTS, "conch_crc100k_prompts.json")))["0"]
 TEMPLATES = crc["templates"]                       # 22 templates w/ "CLASSNAME"
 CRC_CN = crc["classnames"]                          # dict: ADI..TUM -> [synonyms]
-SIC_CN = json.load(open("/home/shiwon/sicap_prompts.json"))["0"]["classnames"]
+SIC_CN = json.load(open(os.path.join(PROMPTS, "sicap_prompts.json")))["0"]["classnames"]
 
 def prompts_for(classnames_dict):
     """Return (class_order, [ [prompt,...] per class ]) using synonyms x templates."""
@@ -55,7 +56,6 @@ def run_model(tag, pp, enc_img, enc_txt):
 
 # ---- CONCH ----
 try:
-    import os
     from conch.open_clip_custom import create_model_from_pretrained, get_tokenizer, tokenize
     tokh = open(os.path.expanduser("~/.cache/huggingface/token")).read().strip()
     m, pp = create_model_from_pretrained('conch_ViT-B-16', 'hf_hub:MahmoodLab/conch', hf_auth_token=tokh)

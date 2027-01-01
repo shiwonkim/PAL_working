@@ -19,10 +19,11 @@ Three sources (each a subcommand)::
     python -m src.datasets.grounding_prep vg       --raw data/visual_genome/raw --out data/visual_genome/vg_test.jsonl
 
 ENVIRONMENT: the refcoco/referit builders need HuggingFace ``datasets`` (vg does
-not). Install it in a SEPARATE environment — adding ``datasets`` to the project's
-training env (conda ``structure``) upgrades ``huggingface-hub`` past transformers
-4.45.2's ``<1.0`` pin and breaks the train/eval pipeline. This is a one-off
-data-prep step; the pipeline only reads the resulting JSONL.
+not). Install it in a SEPARATE environment: ``datasets`` allows
+``huggingface-hub<2.0`` while transformers 4.45.2 pins ``<1.0``, so an install that
+does not respect the existing pin can move ``huggingface-hub`` past it and break the
+train/eval pipeline. This is a one-off data-prep step; the pipeline only reads the
+resulting JSONL.
 
 Provenance / verification status (this repo is a code-only refactor copy; the
 original one-off builders were lost, so refcoco/referit were reconstructed from

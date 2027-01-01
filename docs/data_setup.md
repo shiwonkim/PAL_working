@@ -113,6 +113,79 @@ or ImageFolder will count a phantom 3rd class. Finally create the `all5/` symlin
 
 ---
 
+## Segmentation and grounding datasets (separate CLIs)
+
+`src.eval` never loads these. Zero-shot segmentation and phrase grounding are their
+own entry points and take their **own data roots**, so unlike everything above these
+paths are not resolved through `paths.data_path` — pass them explicitly.
+
+### Zero-shot segmentation
+
+```bash
+python -m src.evaluation.zero_shot_segmentation \
+    --config <yaml> --checkpoint <ckpt> --layer-img 23 --layer-txt 24 \
+    --dataset voc2012 --data-root data/pascal_voc \
+    --methods anchor_codebook,direct_cosine --text-strategies raw,ensemble
+```
+
+The flag is `--config`, **not** `--config_path` (the grounding CLI below uses
+`--config_path` — they differ). `--data-root` is per dataset; its default
+`data/pascal_voc` only fits `voc2012`.
+
+| `--dataset` | `--data-root` | layout | eval set | classes |
+|---|---|---|---|---|
+| `voc2012` | `data/pascal_voc` | torchvision `VOCSegmentation(year=2012, image_set="val")` → `VOCdevkit/VOC2012/{JPEGImages,SegmentationClass,ImageSets/Segmentation/val.txt}`; `--download` fetches it | 1,449 | 1 + 20 |
+| `pascal_context` | `data/pascal_context` | `images/` (symlink or copy of `VOCdevkit/VOC2010/JPEGImages`), `trainval/*.mat` (Stanford Context release), `labels.txt` (raw-label → name map), `val.txt` (one image id per line) | the ids listed in `val.txt` | 1 + 59 |
+| `ade20k` | `data/ade20k` | unzip `ADEChallengeData2016.zip` → `ADEChallengeData2016/{images,annotations}/validation/` | 2,000 | 1 + 150 |
+
+- **`val.txt` is load-bearing for `pascal_context`.** If it is missing the loader
+  logs a warning and enumerates *every* `.mat` under `trainval/` (10,103 images) —
+  the unofficial "all trainval" protocol, not the Context-59 val split. Check that
+  log line before reporting a Context number.
+- `pascal_context` reads `labels.txt`, not the `59_labels.txt` named in the class
+  docstring; the public release ships both. Without `labels.txt` the 460 → 59
+  remapping is disabled (another warning) and the numbers are meaningless.
+- `pascal_context` needs `scipy` for the `.mat` files (deferred import — only that
+  dataset pays for it).
+- ADE20K's raw PNGs use label 0 = unknown, which the spec treats as ignore.
+
+### Phrase grounding (pointing game)
+
+```bash
+python -m src.evaluation.grounding \
+    --config_path <yaml> --ckpt <ckpt> --method anchor_codebook \
+    --layer-img 23 --layer-txt 24 --dataset flickr30k
+```
+
+| `--dataset` | images | annotations | source |
+|---|---|---|---|
+| `flickr30k` *(default)* | `data/flickr30k` (also tries `images/`, `flickr30k-images/`, `flickr30k_images/`) | `data/flickr30k_entities/Sentences/<id>.txt` + `Annotations/<id>.xml`; split ids from `data/flickr30k/test.txt`, else `data/COCO/karpathy_splits/dataset_flickr30k.json` | ships with Flickr30k Entities |
+| `refcoco` | `data/COCO/train2014` | `data/refcoco/<variant>_<split>.jsonl`, variants `refcoco refcocoplus refcocog` | built (below) |
+| `referit` | `data/referit/images` | `data/referit/referit_<split>.jsonl` (berkeley split) | built (below) |
+| `vg` | `data/visual_genome/images` | `data/visual_genome/vg_test.jsonl` | built (below) |
+
+The three JSONL sets are built once, from their canonical public sources:
+
+```bash
+python -m src.datasets.grounding_prep refcoco --out-dir data/refcoco
+python -m src.datasets.grounding_prep referit --out-dir data/referit
+python -m src.datasets.grounding_prep vg --raw data/visual_genome/raw \
+    --out data/visual_genome/vg_test.jsonl
+```
+
+- `vg` reads the official `region_descriptions.json` + `image_data.json` under
+  `--raw`, and needs no extra packages.
+- **`refcoco` and `referit` need HuggingFace `datasets`; install it in a SEPARATE
+  environment.** `datasets` allows `huggingface-hub<2.0` while transformers 4.45.2
+  pins `<1.0`, so an install that does not respect the existing pin can move
+  `huggingface-hub` past it and break train/eval. This is a one-off prep step; the
+  pipeline only reads the resulting JSONL.
+- Each builder's provenance and byte-exact verification status is recorded in the
+  `src/datasets/grounding_prep.py` docstring. The paper's grounding uses RefCOCOg
+  (UMD test) and the RefCLEF/Berkeley test split (Appendix A.1).
+
+---
+
 ## Other datasets supported by `get_datasets` (not in the core paper benchmark)
 
 `get_datasets` also dispatches these (available if you want them; same

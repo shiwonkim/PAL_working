@@ -48,7 +48,8 @@ pip install -r docker/requirements.txt
 ## Data
 
 Datasets live under `data/` (gitignored). See **[`docs/data_setup.md`](docs/data_setup.md)**
-for the per-dataset layout (COCO / Flickr30k / the zero-shot classification sets).
+for the per-dataset layout — COCO / Flickr30k and the zero-shot classification sets for
+the main benchmark, PathCap / CRC-100K / SICAP / LC25000 for the pathology application.
 
 ## Quick Start
 
@@ -72,6 +73,41 @@ CKPT=<checkpoint.pth> bash run_pipeline.sh configs/pal/vitl_roberta/token_k512.y
 
 Multi-seed runs: repeat training with `--seed 42`, `--seed 44`, `--seed 123`.
 Data-scale sweeps: set `training.n_random_subsample_train`.
+
+## Pathology (Table V / App. E)
+
+The pathology application runs through the same two entry points — only the encoder pair
+and the data change, via config. Its reproduction path spans several documents, so the
+order is:
+
+```bash
+# 1. lay out the crc100k / sicap / lc25000 / pathcap trees   -> docs/data_setup.md
+
+# 2. PathCap ships no split and no length filter, so build the selection CSVs first
+python -m src.datasets.pathcap_selection
+
+# 3. train one of the five methods at the pathology encoder pair (UNI + PubMedBERT)
+python -m src.train --config_path configs/pal/uni_pubmedbert/token_k512_pathcap.yaml
+
+# 4. eval on the paper's five pathology benchmarks
+python -m src.eval --config_path configs/pal/uni_pubmedbert/token_k512_pathcap.yaml \
+    --ckpt <checkpoint.pth> --label <any> \
+    --zs crc100k,sicap,lc25000_lung,lc25000_colon,lc25000
+```
+
+- **Configs** — all five methods (ReLATE / STRUCTURE / SAIL / FreezeAlign / CSA) ship at
+  `configs/<method>/uni_pubmedbert/*_pathcap.yaml`, each differing from its
+  `vitl_roberta` sibling only in the encoders, data and layer pair. See
+  [`configs/README.md`](configs/README.md).
+- **Data layout and the selection build** (including `--verify`, which reproduces the
+  tracked CSVs byte-for-byte) — [`docs/data_setup.md`](docs/data_setup.md).
+- **Frozen-VLM reference rows** (CLIP / QuiltNet / PLIP / CONCH / MUSK) have their own
+  runners and **their own conda envs** —
+  [`scripts/vlm_baselines/README.md`](scripts/vlm_baselines/README.md). Do not install
+  them into the pipeline env: `open_clip` pulls timm >= 1.0, which breaks the `torch.fx`
+  feature extractor this pipeline depends on.
+- Quadratic-weighted Cohen's kappa is computed for every benchmark but is only meaningful
+  for SICAP, the one benchmark whose labels are ordinal.
 
 ## Results & logs — the output contract
 
@@ -122,7 +158,7 @@ PAL/
 │   └── utils/               # checkpoint, run_io (output contract), yaml_loader, ...
 ├── scripts/
 │   ├── analysis/            # learned-anchor analysis (Fig 7/8); not the main eval
-│   └── vlm_baselines/       # external VLM references (CLIP/CONCH/…, separate envs)
+│   └── vlm_baselines/       # frozen-VLM references, natural + pathology (separate envs)
 ├── run_pipeline.sh          # train -> eval chain
 └── data/, results/          # datasets / outputs (gitignored)
 ```

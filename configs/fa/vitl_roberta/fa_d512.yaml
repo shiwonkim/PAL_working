@@ -44,11 +44,15 @@ overrides:
 
     evaluation:
         token_level_zero_shot: true
+        # Paper suite (Table I / App. A): STL10, CIFAR100, Caltech101, DTD, EuroSAT.
+        # Identical across every general-domain config -- the paper states all
+        # methods share evaluation splits, so this list must not drift per method.
         zero_shot_datasets:
-            - "cifar10"
             - "stl10"
             - "cifar100"
-            - "mnist"
+            - "caltech101"
+            - "dtd"
+            - "eurosat"
         retrieval_datasets:
             - "flickr30"
             - "coco_karpathy"

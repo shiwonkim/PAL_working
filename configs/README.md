@@ -53,6 +53,19 @@ image/text layers `(23, 24)`, batch size `4096`, AdamW with cosine annealing,
 `CLIPLoss` at contrastive temperature `τ = 0.05`, and the COCO 2014 alignment set
 (82,783 pairs). They differ **only** in the alignment layer and a few method toggles.
 
+They also share the evaluation axes, which the paper requires ("all methods share
+frozen encoders, layer pairs, alignment data, and evaluation splits"):
+
+| axis | value | set by |
+|---|---|---|
+| zero-shot classification | `stl10, cifar100, caltech101, dtd, eurosat` | `evaluation.zero_shot_datasets` (identical in all seven configs) |
+| cross-modal retrieval | `flickr30, coco_karpathy` (R@1) | `evaluation.retrieval_datasets` (identical in all seven) |
+| zero-shot segmentation | `voc2012, pascal_context, ade20k` | `--dataset` on `src.evaluation.zero_shot_segmentation`, not the config |
+| phrase grounding | `flickr30k, referit, refcoco` (RefCOCOg) | `--dataset` on `src.evaluation.grounding`, not the config |
+
+`src/eval.py` overrides the zero-shot list from `--zs` when given, so a per-run subset
+is a CLI argument -- do not edit it into a config, or the methods stop being comparable.
+
 ### Method axis (Tables I, II)
 
 To run a different method at the default encoder, change `training.alignment_layer_name`

@@ -144,7 +144,9 @@ The flag is `--config`, **not** `--config_path` (the grounding CLI below uses
   log line before reporting a Context number.
 - `pascal_context` reads `labels.txt`, not the `59_labels.txt` named in the class
   docstring; the public release ships both. Without `labels.txt` the 460 → 59
-  remapping is disabled (another warning) and the numbers are meaningless.
+  remapping is skipped (another warning) and the raw labels, which run to 459, are
+  cast to `uint8` — they wrap mod 256 onto arbitrary ids, many of them inside the
+  valid 0–59 range, so the masks still look well-formed and the mIoU is meaningless.
 - `pascal_context` needs `scipy` for the `.mat` files (deferred import — only that
   dataset pays for it).
 - ADE20K's raw PNGs use label 0 = unknown, which the spec treats as ignore.

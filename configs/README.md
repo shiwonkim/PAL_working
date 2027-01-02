@@ -150,4 +150,3 @@ meaningful for SICAP, whose labels are ordinal.
 - `default.yaml` — shared defaults (our modified base; not immutable).
 - `_reference_structure/` — original STRUCTURE configs, kept untouched for reference only; do not run.
 - `dryrun/` — smoke-test configs.
-- `clip/` — CLIP zero-shot/eval reference config.

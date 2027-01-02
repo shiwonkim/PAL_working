@@ -274,8 +274,8 @@ class AlignmentTrainer(Trainer):
                     f"Unknown layer selection type: {self.config['layer_selection']['type']}"
                 )
             _, _, alignment_list = compute_score(
-                x_feats=image_features[sel_samples].float().to(self.device),
-                y_feats=text_features[sel_samples].float().to(self.device),
+                x_feats=image_features[sel_samples].to(self.device).float(),
+                y_feats=text_features[sel_samples].to(self.device).float(),
                 metric=self.config["layer_selection"]["metric"],
                 **self.config["layer_selection"].get("metric_kwargs", {}),
             )
@@ -1625,19 +1625,19 @@ class AlignmentTrainer(Trainer):
                 continue  # Skip last batch if it's not full, to simplify mixup
 
             idx = perm[i:end_i]
-            image_feats = image_features[idx].float().to(self.device)
-            text_feats = text_features[idx].float().to(self.device)
+            image_feats = image_features[idx].to(self.device).float()
+            text_feats = text_features[idx].to(self.device).float()
 
             if self.config["training"].get("fixed_structure", False):
-                image_features_fixed = image_features_fixed.float().to(self.device)
-                text_features_fixed = text_features_fixed.float().to(self.device)
+                image_features_fixed = image_features_fixed.to(self.device).float()
+                text_features_fixed = text_features_fixed.to(self.device).float()
 
             if mixup_alpha > 0.0:
                 # Gather the rolled-perm rows — same pairing as rolling the old
                 # shuffled tensor, without copying it.
                 idx2 = perm_rolled[i:end_i]
-                image_feats2 = image_features[idx2].float().to(self.device)
-                text_feats2 = text_features[idx2].float().to(self.device)
+                image_feats2 = image_features[idx2].to(self.device).float()
+                text_feats2 = text_features[idx2].to(self.device).float()
                 # Apply Mixup
                 # Sample a single interpolation coefficient
                 lam = np.random.beta(mixup_alpha, mixup_alpha)
@@ -1675,7 +1675,7 @@ class AlignmentTrainer(Trainer):
             if additional_image_features is not None:
                 N_splits_img = len(additional_image_features)
                 add_image_feats = additional_image_features[i % N_splits_img]
-                add_image_feats = add_image_feats.float().to(self.device)
+                add_image_feats = add_image_feats.to(self.device).float()
                 add_aligned_image_feats = alignment_image(add_image_feats)
                 loss_kwargs["add_image_features"] = (
                     add_image_feats,
@@ -1685,7 +1685,7 @@ class AlignmentTrainer(Trainer):
             if additional_text_features is not None:
                 N_splits_txt = len(additional_text_features)
                 add_text_feats = additional_text_features[i % N_splits_txt]
-                add_text_feats = add_text_feats.float().to(self.device)
+                add_text_feats = add_text_feats.to(self.device).float()
                 add_aligned_text_feats = alignment_text(add_text_feats)
                 loss_kwargs["add_text_features"] = (
                     add_text_feats,
@@ -1788,14 +1788,14 @@ class AlignmentTrainer(Trainer):
                     "structural_preservation_k", [100]
                 ):
                     tw = trustworthiness(
-                        X=original[:n_samples].float().to(self.device),
-                        Z=aligned[:n_samples].float().to(self.device),
+                        X=original[:n_samples].to(self.device).float(),
+                        Z=aligned[:n_samples].to(self.device).float(),
                         k=k,
                         use_approx=True,
                     )
                     cont = continuity(
-                        X=original[:n_samples].float().to(self.device),
-                        Z=aligned[:n_samples].float().to(self.device),
+                        X=original[:n_samples].to(self.device).float(),
+                        Z=aligned[:n_samples].to(self.device).float(),
                         k=k,
                         use_approx=True,
                     )
@@ -1806,15 +1806,15 @@ class AlignmentTrainer(Trainer):
             # x_feats gathered in perm order to match y_feats (l_aligned_*,
             # appended in shuffle order).
             alignment_score_img, _, _ = compute_score(
-                x_feats=image_features[perm[:n_samples]].float().to(self.device),
-                y_feats=l_aligned_image_feats[:n_samples].float().to(self.device),
+                x_feats=image_features[perm[:n_samples]].to(self.device).float(),
+                y_feats=l_aligned_image_feats[:n_samples].to(self.device).float(),
                 metric=self.config["layer_selection"]["metric"],
                 show_progress=False,
                 **self.config["layer_selection"].get("metric_kwargs", {}),
             )
             alignment_score_txt, _, _ = compute_score(
-                x_feats=text_features[perm[:n_samples]].float().to(self.device),
-                y_feats=l_aligned_text_feats[:n_samples].float().to(self.device),
+                x_feats=text_features[perm[:n_samples]].to(self.device).float(),
+                y_feats=l_aligned_text_feats[:n_samples].to(self.device).float(),
                 metric=self.config["layer_selection"]["metric"],
                 show_progress=False,
                 **self.config["layer_selection"].get("metric_kwargs", {}),
@@ -1873,8 +1873,8 @@ class AlignmentTrainer(Trainer):
         for i in range(0, num_samples, self.train_batch_size):
             image_feats = image_features[i : i + self.train_batch_size]
             text_feats = text_features[i : i + self.train_batch_size]
-            image_feats = image_feats.float().cuda()
-            text_feats = text_feats.float().cuda()
+            image_feats = image_feats.to(self.device).float()
+            text_feats = text_feats.to(self.device).float()
 
             aligned_image_feats = alignment_image(image_feats)
             text_mask_batch = (
@@ -1948,14 +1948,14 @@ class AlignmentTrainer(Trainer):
                     "structural_preservation_k", [100]
                 ):
                     tw = trustworthiness(
-                        X=original[:n_samples].float().to(self.device),
-                        Z=aligned[:n_samples].float().to(self.device),
+                        X=original[:n_samples].to(self.device).float(),
+                        Z=aligned[:n_samples].to(self.device).float(),
                         k=k,
                         use_approx=True,
                     )
                     cont = continuity(
-                        X=original[:n_samples].float().to(self.device),
-                        Z=aligned[:n_samples].float().to(self.device),
+                        X=original[:n_samples].to(self.device).float(),
+                        Z=aligned[:n_samples].to(self.device).float(),
                         k=k,
                         use_approx=True,
                     )
@@ -1964,15 +1964,15 @@ class AlignmentTrainer(Trainer):
         if self.config["training"].get("log_repr_similarity", False):
             n_samples = self.config["layer_selection"]["n_samples"]
             alignment_score_img, _, _ = compute_score(
-                x_feats=image_features[:n_samples].float().to(self.device),
-                y_feats=l_aligned_image_feats[:n_samples].float().to(self.device),
+                x_feats=image_features[:n_samples].to(self.device).float(),
+                y_feats=l_aligned_image_feats[:n_samples].to(self.device).float(),
                 metric=self.config["layer_selection"]["metric"],
                 show_progress=False,
                 **self.config["layer_selection"].get("metric_kwargs", {}),
             )
             alignment_score_txt, _, _ = compute_score(
-                x_feats=text_features[:n_samples].float().to(self.device),
-                y_feats=l_aligned_text_feats[:n_samples].float().to(self.device),
+                x_feats=text_features[:n_samples].to(self.device).float(),
+                y_feats=l_aligned_text_feats[:n_samples].to(self.device).float(),
                 metric=self.config["layer_selection"]["metric"],
                 show_progress=False,
                 **self.config["layer_selection"].get("metric_kwargs", {}),
@@ -2308,14 +2308,14 @@ class AlignmentTrainer(Trainer):
                         "structural_preservation_k", [100]
                     ):
                         tw = trustworthiness(
-                            X=original[:n_samples].float().to(self.device),
-                            Z=aligned[:n_samples].float().to(self.device),
+                            X=original[:n_samples].to(self.device).float(),
+                            Z=aligned[:n_samples].to(self.device).float(),
                             k=k,
                             use_approx=True,
                         )
                         cont = continuity(
-                            X=original[:n_samples].float().to(self.device),
-                            Z=aligned[:n_samples].float().to(self.device),
+                            X=original[:n_samples].to(self.device).float(),
+                            Z=aligned[:n_samples].to(self.device).float(),
                             k=k,
                             use_approx=True,
                         )
@@ -2479,8 +2479,8 @@ class AlignmentTrainer(Trainer):
                     text_feats = text_features_val[
                         i : i + self.eval_batch_size, text_layer_idx
                     ]
-                image_feats = image_feats.float().to(self.device)
-                text_feats = text_feats.float().to(self.device)
+                image_feats = image_feats.to(self.device).float()
+                text_feats = text_feats.to(self.device).float()
 
                 if token_level_retrieval:
                     image_feats = alignment_image(image_feats)
